@@ -1,5 +1,5 @@
 // 算子白名单：AI 只能从这些里挑，代码由本地实现渲染（不由模型生成）
-import { describe, pearson, linearFit, correlationPValue, detectOutliers, round, meanStd, welchTTest, histogram } from './stats.js';
+import { describe, pearson, linearFit, correlationPValue, detectOutliers, round, meanStd, welchTTest, histogram, statisticsReplaySource } from './stats.js';
 import { columnValues, numericValues } from './csv.js';
 
 /** 破坏性算子：涉及删数据，必须人工确认 */
@@ -292,4 +292,14 @@ function maskRows(dataset, excludedRows) {
   if (!excludedRows || excludedRows.length === 0) return dataset.rows;
   const drop = new Set(excludedRows);
   return dataset.rows.filter((_, i) => !drop.has(i + 2));
+}
+
+/** 与浏览器执行同一份算子和私有辅助函数。 */
+export function operatorReplaySource() {
+  const operators = Object.entries(OPERATORS).map(([name, { label, params, run }]) =>
+    `${JSON.stringify(name)}: { label: ${JSON.stringify(label)}, params: ${JSON.stringify(params)}, ${run} }`);
+  return `${statisticsReplaySource()}
+${[pairsOf, groupValues, maskRows].join('\n')}
+const DESTRUCTIVE = new Set(${JSON.stringify([...DESTRUCTIVE])});
+const OPERATORS = {${operators.join(',\n')}};`;
 }

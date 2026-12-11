@@ -1,19 +1,22 @@
 import { toDataset } from '../kernel/csv.js';
-import { columnProfiles, profileWarnings, forceNumericColumn } from '../kernel/profile.js';
+import { applyNumericColumns, columnProfiles, profileWarnings, forceNumericColumn } from '../kernel/profile.js';
 import { executePlan, validatePlan } from '../kernel/index.js';
 import { compileByRules, compileByLLM, buildClaims, renderClaim, groupCandidates, withoutDropOutliers } from '../planner.js';
 import { sha256, shortHash } from '../kernel/hash.js';
 import { buildReproducePackage } from '../export/package.js';
-import { verifyPackage } from '../export/verify-runner.js';
+import { hasReportEvidence, uncoveredReportSteps, verifyReportClaims } from '../export/report-claims.js';
+import { executionEvidenceDifferences, verifyPackage } from '../export/verify-runner.js';
 import { auditReport, auditBatchToMarkdown, auditToMarkdown, resolveStepField, summarizeAudits } from '../audit.js';
 import { zipStore } from '../export/zip.js';
 import { decodeTextBuffer, encodingNote } from '../kernel/decode.js';
-import { readZip, findEntry } from '../kernel/unzip.js';
+import { readReproduceArchive } from '../kernel/unzip.js';
 import { runAdversarialCases } from '../adversarial.js';
 import { runSensitivity, verdictText } from '../sensitivity.js';
 
 const $ = (id) => document.getElementById(id);
-const state = { rawCsv: '', dataset: null, plan: null, run: null, claims: [], needsConfirm: false, demo: false };
+const state = { rawCsv: '', sourceDataset: null, dataset: null, dataHash: '', dataName: '', plan: null, run: null, claims: [], needsConfirm: false, demo: false };
+let activeRun = null;
+let activePlanOperation = null;
 
 
 // ---------- 基础交互 ----------
@@ -32,41 +35,92 @@ function setStatus(text, live = false) {
   pill.textContent = text;
   pill.classList.toggle('live', live);
 }
+function importFeedback(message, kind = '') {
+  const status = $('importStatus');
+  status.textContent = message;
+  status.className = 'import-status hint' + (kind ? ' ' + kind : '');
+}
+
+function auditTask(status) {
+  $('auditTask').textContent = '审计任务：' + status;
+}
+
 function show(id, visible = true) { $(id).classList.toggle('hidden', !visible); }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- 01 数据接入 ----------
-/** 读 CSV 文件：先按 UTF-8 严格解码，不是 UTF-8 就按 GB18030（Excel 导出的中文 CSV） */
-async function readCsvFile(file) {
-  const { text, encoding } = decodeTextBuffer(new Uint8Array(await file.arrayBuffer()));
-  const note = encodingNote(encoding);
-  if (note) toast(note, 'ok');
-  return { text, encoding };
+let latestDataImport = 0;
+function beginDataImport() {
+  invalidatePlanOperation();
+  show('reproResult', false);
+  clearAnalysisChecks();
+  return ++latestDataImport;
 }
 
-async function loadCsv(text, label = 'CSV', encoding = 'UTF-8') {
+function captureDataSession() {
+  const importId = latestDataImport;
+  const { dataset } = state;
+  return () => importId === latestDataImport && dataset === state.dataset;
+}
+
+let latestClipboardCopy = 0;
+async function copyWithNotice(text, success, failure, resultIsCurrent = () => true) {
+  const sessionIsCurrent = captureDataSession();
+  const copyId = ++latestClipboardCopy;
+  const isCurrent = () => sessionIsCurrent() && copyId === latestClipboardCopy && resultIsCurrent();
+  try {
+    await navigator.clipboard.writeText(text);
+    if (isCurrent()) toast(success, 'ok');
+  } catch {
+    if (isCurrent()) toast(failure, 'warn');
+  }
+}
+
+/** 读 CSV 文件：先按 UTF-8 严格解码，不是 UTF-8 就按 GB18030（Excel 导出的中文 CSV） */
+async function loadCsvFile(file, importId) {
+  try {
+    const rawCsv = new Uint8Array(await file.arrayBuffer());
+    if (importId !== latestDataImport) return;
+    const { text, encoding } = decodeTextBuffer(rawCsv);
+    const note = encodingNote(encoding);
+    if (note) toast(note, 'ok');
+    await loadCsv(text, file.name, importId, { encoding, rawCsv });
+  } catch (err) {
+    if (importId === latestDataImport) {
+      importFeedback(`${file.name} · 读取失败：${err.message}`, 'bad');
+      toast(`读取失败：${err.message}`, 'error');
+    }
+  }
+}
+
+async function loadCsv(text, label, importId, { encoding = 'UTF-8', rawCsv = text, dataHash } = {}) {
   try {
     const dataset = toDataset(text);
-    state.rawCsv = text;
+    const hash = dataHash ?? await sha256(rawCsv);
+    if (importId !== latestDataImport) return null;
+    state.rawCsv = rawCsv;
+    state.sourceDataset = dataset;
     state.dataset = dataset;
-    state.plan = null;
-    state.run = null;
-    const hash = await sha256(text);
+    replacePlan(null);
     state.dataHash = hash;
+    state.dataName = label;
+    invalidateAuditResults();
     const numeric = dataset.columns.filter((c) => c.kind === 'number').map((c) => c.name);
     $('datasetInfo').innerHTML = [
-      `<span class="chip">来源 <b>${label}</b></span>`,
+      `<span class="chip">来源 <b>${escapeHtml(label)}</b></span>`,
       `<span class="chip">行数 <b>${dataset.rowCount}</b></span>`,
       `<span class="chip">列数 <b>${dataset.columns.length}</b></span>`,
-      `<span class="chip">数值列 <b>${numeric.join(' / ') || '无'}</b></span>`,
+      `<span class="chip">数值列 <b>${escapeHtml(numeric.join(' / ') || '无')}</b></span>`,
       encoding === 'UTF-8' ? '' : `<span class="chip">编码 <b>${encoding}</b>（已自动转换）</span>`,
       `<span class="chip">SHA-256 <b>${shortHash(hash, 16)}</b></span>`,
     ].join('');
+    importFeedback(`${label} · ${dataset.rowCount} 行 · ${dataset.columns.length} 列 · ${encoding}`);
     show('datasetInfo', true);
+    show('dataInspection', true);
     renderProfile(dataset);
     renderPreview(dataset);
     setStatus(`已载入 ${dataset.rowCount} 行 · 原始层只读`, true);
-    show('step3', false); show('step4', false); show('step5', false);
+    show('step3', false);
     fillColumnSelects();
     renderIntentChips();
     if (numeric.length < 2) {
@@ -74,17 +128,30 @@ async function loadCsv(text, label = 'CSV', encoding = 'UTF-8') {
     }
     return dataset;
   } catch (err) {
-    toast(`解析失败：${err.message}`, 'error');
+    if (importId === latestDataImport) {
+      importFeedback(`${label} · 解析失败：${err.message}`, 'bad');
+      toast(`解析失败：${err.message}`, 'error');
+    }
     return null;
   }
 }
 
-$('fileInput').addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  const { text, encoding } = await readCsvFile(file);
-  loadCsv(text, file.name, encoding);
-});
+async function importFile(file, zip) {
+  const importId = beginDataImport();
+  const size = Number.isFinite(file.size) ? ` · ${file.size.toLocaleString('zh-CN')} 字节` : '';
+  importFeedback(`正在读取 ${file.name}${size}…`);
+  if (zip) await loadReproducePackage(file, importId);
+  else await loadCsvFile(file, importId);
+}
+
+for (const [button, input, zip] of [['csvPick', 'fileInput', false], ['zipPick', 'zipInput', true]]) {
+  $(button).addEventListener('click', () => $(input).click());
+  $(input).addEventListener('change', async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (file) await importFile(file, zip);
+  });
+}
 
 /** 前 8 行预览：用户上传后第一件事是确认“传对了吗” */
 function renderPreview(dataset) {
@@ -99,7 +166,7 @@ function renderPreview(dataset) {
   }).join('')}</tr>`).join('');
   $('dataPreview').innerHTML = `
     <div class="preview-head">前 ${rows.length} 行预览<span class="hint">共 ${dataset.rowCount} 行 · ${dataset.columns.length} 列</span></div>
-    <div class="preview-scroll">
+    <div class="preview-scroll" role="region" tabindex="0" aria-label="原始数据预览">
       <table>
         <thead><tr>${head}</tr></thead>
         <tbody>${body}</tbody>
@@ -130,7 +197,7 @@ function renderProfile(dataset) {
   }).join('');
   $('dataProfile').innerHTML = `
     <div class="preview-head">数据体检<span class="hint">${dataset.columns.length} 列 · ${dataset.rowCount} 行${warnings.length ? ` · ⚠ ${escapeHtml(warnings.slice(0, 3).join('；'))}${warnings.length > 3 ? ' …' : ''}` : ' · 未发现明显问题'}</span></div>
-    <div class="preview-scroll">
+    <div class="preview-scroll" role="region" tabindex="0" aria-label="数据体检表格">
       <table>
         <thead><tr><th>列</th><th>行数</th><th>缺失</th><th>不同取值</th><th>范围 / 最常见</th></tr></thead>
         <tbody>${rows}</tbody>
@@ -148,9 +215,10 @@ $('dataProfile').addEventListener('click', (e) => {
     const res = forceNumericColumn(state.dataset, name);
     if (res.already) return toast(`${name} 已经是数值列了`, 'warn');
     state.dataset = res.dataset;
-    state.plan = null;
-    state.run = null;
-    show('step3', false); show('step4', false); show('step5', false);
+    replacePlan(null);
+    invalidateAuditResults();
+    show('reproResult', false);
+    show('step3', false);
     renderProfile(state.dataset);
     renderPreview(state.dataset);
     fillColumnSelects();
@@ -169,68 +237,118 @@ dropzone.addEventListener('drop', async (e) => {
   e.preventDefault(); dropzone.classList.remove('drag');
   const file = e.dataTransfer?.files?.[0];
   if (!file) return;
-  // 拖进来的是复现包 zip → 走「一键重跑」，不是当 CSV 解析
-  if (/\.zip$/i.test(file.name) || file.type === 'application/zip') { await loadReproducePackage(file); return; }
-  const { text, encoding } = await readCsvFile(file);
-  loadCsv(text, file.name, encoding);
+  await importFile(file, /\.zip$/i.test(file.name) || file.type === 'application/zip');
 });
-$('loadPaste').addEventListener('click', () => {
+$('loadPaste').addEventListener('click', async () => {
   const text = $('pasteInput').value.trim();
-  if (!text) return toast('先粘贴 CSV 内容', 'warn');
-  loadCsv(text, '粘贴');
+  if (!text) {
+    importFeedback('先粘贴 CSV 内容', 'bad');
+    return toast('先粘贴 CSV 内容', 'warn');
+  }
+  await loadCsv(text, '粘贴', beginDataImport());
 });
 
 /**
- * 拖进来一个复现包：用包里自己的 data.csv + plan.json 重新执行一遍，
- * 再和包里的 run.json / meta.json 对账（与 verify.mjs 同一套口径，5 项检查）。
+ * 拖进来一个复现包：先做五项基础对账，再用 data.csv + plan.json 独立重跑。
+ * 四份执行证据都可用时才核对确定性产物。新版包另逐条验证报告结论。
  */
-async function loadReproducePackage(file) {
-  const banner = (cls, title, hint) => {
-    $('reproResult').innerHTML = `<div class="audit-summary ${cls}">
-      <span class="verdict-big">${title}</span><span class="hint">${hint}</span></div>`;
+async function loadReproducePackage(file, importId) {
+  const sourceHint = (dataset) => `<span class="hint">复现包 <b>${escapeHtml(file.name)}</b>${
+    state.dataset && state.dataset !== dataset ? ` · 当前预览仍属于上一份数据 <b>${escapeHtml(state.dataName)}</b>` : ''
+  }</span>`;
+  let dataset;
+  const banner = (title, hint = '') => {
+    $('reproResult').innerHTML = `<div class="audit-summary">
+      <span class="verdict-big">${title}</span>${sourceHint(dataset)}<span class="hint">${hint}</span></div>`;
     show('reproResult', true);
   };
-  banner('', '正在读复现包…', escapeHtml(file.name));
+  banner('正在读复现包…');
+  const reportMismatchTitle = (result) => result.results.some((row) => row.verdict === 'mismatch')
+    ? '❌ 不符 · 报告结论与独立重算存在差异' : '❌ 不符 · 报告文件与导出记录不一致';
+  let reportInput, reportBytes;
+  let evidence;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const optionalText = (content) => {
+    try { return content ? decoder.decode(content) : undefined; }
+    catch { return ''; }
+  };
+  const readEvidenceJson = (name) => {
+    try { return JSON.parse(decoder.decode(evidence[name])); }
+    catch { throw new Error(`${name} 不是有效的 UTF-8 JSON`); }
+  };
   try {
-    const files = await readZip(new Uint8Array(await file.arrayBuffer()));
-    const dec = (b) => new TextDecoder('utf-8').decode(b);
-    const dataBytes = findEntry(files, 'data.csv');
-    const planBytes = findEntry(files, 'plan.json');
-    const runBytes = findEntry(files, 'run.json');
-    const metaBytes = findEntry(files, 'meta.json');
-    if (!dataBytes || !planBytes) throw new Error('包里没有 data.csv 或 plan.json，不像是 ReproLab 的复现包');
+    const required = ['data.csv', 'plan.json', 'run.json', 'meta.json'];
+    const bytes = await file.arrayBuffer();
+    if (importId !== latestDataImport) return;
+    const { files, reportFileIssues, hasManifestEntry } = await readReproduceArchive(bytes);
+    if (importId !== latestDataImport) return;
+    reportBytes = files.get('report.md');
+    reportInput = {
+      manifestText: optionalText(files.get('claims.json')) ?? (hasManifestEntry ? '' : undefined),
+      reportText: optionalText(reportBytes),
+      reportFileIssues,
+    };
+    evidence = Object.fromEntries(required.map((name) => [name, files.get(name)]));
+    const missing = required.filter((name) => !evidence[name]?.length);
+    if (missing.length) throw new Error(`证据文件缺失或为空：${missing.join('、')}`);
 
-    const rawCsv = decodeTextBuffer(dataBytes).text;
-    const plan = JSON.parse(dec(planBytes));
-    const run = runBytes ? JSON.parse(dec(runBytes)) : null;
-    const meta = metaBytes ? JSON.parse(dec(metaBytes)) : null;
-
-    // 载入包里的数据（走正常接入流程，界面状态保持一致）
-    await loadCsv(rawCsv, `${file.name} → data.csv`);
-
-    // 关键一步：不看包里的结论，自己重算一遍
-    const fresh = await executePlan(plan, state.dataset);
-    const sameAsRun = run ? fresh.artifactHash === run.artifactHash : null;
-
-    let checks;
-    let passed;
-    if (run && meta) {
-      const v = await verifyPackage({ rawCsv, plan, run, meta });
-      checks = v.checks;
-      passed = v.passed && sameAsRun !== false;
-    } else {
-      checks = [{ name: '包里带了 data.csv 与 plan.json', pass: true, detail: `${plan.steps.length} 步` }];
-      passed = true;
+    const rawCsv = evidence['data.csv'];
+    const { text, encoding } = decodeTextBuffer(rawCsv);
+    const plan = readEvidenceJson('plan.json');
+    const meta = readEvidenceJson('meta.json');
+    reportInput.meta = meta;
+    const run = readEvidenceJson('run.json');
+    if (reportBytes && hasReportEvidence(meta, reportInput.manifestText, reportInput.reportText)) {
+      reportInput.reportHash = await sha256(reportBytes);
+      if (importId !== latestDataImport) return;
     }
+
+    const { checks, passed: recordsMatch, dataHash } = await verifyPackage({ rawCsv, plan, run, meta });
+    if (importId !== latestDataImport) return;
+    dataset = await loadCsv(text, `${file.name} → data.csv`, importId, { encoding, rawCsv, dataHash });
+    if (importId !== latestDataImport) return;
+    let fresh;
+    let replayError;
+    try {
+      if (!dataset) throw new Error('data.csv 无法载入');
+      fresh = await executePlan(plan, dataset);
+    } catch (err) {
+      if (recordsMatch) throw err;
+      replayError = err;
+    }
+    if (importId !== latestDataImport) return;
+    const sameAsRun = fresh?.artifactHash === run.artifactHash.toLowerCase();
+    const differences = fresh ? executionEvidenceDifferences(run, fresh) : [];
+    const executionMatches = recordsMatch && sameAsRun && differences.length === 0;
+    const reportResult = verifyReportClaims({
+      ...reportInput, plan, record: run, fresh, dataset, dataHash,
+      replayError: replayError && `独立重算失败：${replayError.message}`,
+    });
+    const mismatch = !executionMatches || reportResult?.status === 'mismatch';
+    const undetermined = !mismatch && reportResult?.status === 'unreproducible';
+    const title = !executionMatches ? '❌ 不符 · 包里内容与记录对不上'
+      : mismatch ? reportMismatchTitle(reportResult)
+      : undetermined ? '⚠️ 无法判定 · 报告结论证据不完整'
+      : reportResult ? '✅ 通过 · 执行证据与结论区内的结构化结论一致' : '✅ 通过 · 重算产物与确定性执行证据一致';
+    const replayHint = replayError
+      ? `重算失败：${escapeHtml(replayError.message)}`
+      : `重算产物哈希 <code>${shortHash(fresh.artifactHash, 16)}</code>${sameAsRun ? '（与包内 run.json 一致）' : '（与包内 run.json 不一致）'}${
+        differences.length ? ` · 执行证据不符：${escapeHtml(differences.join('、'))}` : ' · 排除、剔除和筛选行及各步骤标识、算子、参数、输入/输出哈希一致（耗时不参与）'
+      }`;
 
     const ops = plan.steps.map((s) => s.op.replace('_rows', '').replace('_', ' ')).join(' → ');
     $('reproResult').innerHTML = `
-      <div class="audit-summary ${passed ? 'ok' : 'bad'}">
-        <span class="verdict-big">${passed ? '✅ 这份复现包与它的执行记录逐位一致' : '❌ 包里内容与记录对不上'}</span>
-        <span class="hint">${checks.filter((c) => c.pass).length}/${checks.length} 项通过 · 重算产物哈希 <code>${shortHash(fresh.artifactHash, 16)}</code>${sameAsRun === null ? '' : sameAsRun ? '（与包内 run.json 一致）' : '（与包内 run.json 不一致）'}</span>
+      <div class="audit-summary ${mismatch ? 'bad' : undetermined ? 'warn' : 'ok'}">
+        <span class="verdict-big">${title}</span>
+        ${sourceHint(dataset)}
+        <span class="hint">${checks.filter((c) => c.pass).length}/${checks.length} 项通过 · ${replayHint}</span>
       </div>
+      ${reportResult ? renderReportVerification(reportResult) : fresh
+        ? '<div class="hint">整个过程没有用到包里写的任何结论：数据、计划来自包，结果是我刚重算的。</div>' : ''}
+      <details class="evidence-detail execution-evidence"${reportResult ? '' : ' open'}>
+        <summary>执行证据与检查项</summary>
       <div class="audit-plan">${escapeHtml(ops)}</div>
-      <table class="audit-table">
+      <div class="table-scroll" role="region" tabindex="0" aria-label="执行证据检查"><table class="audit-table">
         <thead><tr><th>#</th><th>检查项</th><th>结果</th><th>明细</th></tr></thead>
         <tbody>${checks.map((c, i) => `<tr class="audit-row ${c.pass ? 'ok' : 'bad'}">
           <td class="idx">${i + 1}</td>
@@ -238,15 +356,77 @@ async function loadReproducePackage(file) {
           <td><span class="vchip ${c.pass ? 'ok' : 'bad'}">${c.pass ? 'PASS' : 'FAIL'}</span></td>
           <td class="why">${escapeHtml(c.detail || '')}</td>
         </tr>`).join('')}</tbody>
-      </table>
-      <div class="hint">整个过程没有用到包里写的任何结论：数据、计划来自包，结果是我刚重算的。</div>`;
+      </table></div>
+      </details>
+      ${!reportResult && executionMatches && buildClaims(plan, fresh.steps).length
+        ? `<div class="hint">${meta.reportClaimsVersion === 0 ? '本包' : '旧版复现包'}没有结构化结论，未逐条核验。</div>` : ''}`;
     show('reproResult', true);
-    setStatus(`已重跑复现包 · ${plan.steps.length} 步`, true);
-    toast(passed ? '复现包校验通过' : '复现包与记录不一致', passed ? 'ok' : 'error');
+    setStatus(fresh ? `已重跑复现包 · ${plan.steps.length} 步` : '复现包对账不符 · 未完成重算');
+    importFeedback(`${file.name} · ${checks.length} 项证据检查${fresh ? ' · 已完成重算' : ''}`);
+    if (mismatch) toast('复现包与记录不一致', 'error');
+    else if (undetermined) toast('报告结论无法判定', 'warn');
+    else toast('复现包校验通过', 'ok');
   } catch (err) {
-    banner('bad', '❌ 复现包读不了', escapeHtml(err.message));
-    toast(`复现包处理失败：${err.message}`, 'error');
+    if (importId !== latestDataImport) return;
+    let reportResult;
+    if (reportInput && evidence) {
+      let meta = reportInput.meta;
+      try { meta ??= readEvidenceJson('meta.json'); } catch { /* 仍可尝试独立重算 */ }
+      if (hasReportEvidence(meta, reportInput.manifestText, reportInput.reportText)) {
+        let plan, fresh, dataHash, replayError;
+        try {
+          plan = readEvidenceJson('plan.json');
+          const csv = evidence['data.csv'];
+          if (!csv?.length) throw new Error('缺少 data.csv');
+          fresh = await executePlan(plan, toDataset(decodeTextBuffer(csv).text));
+          dataHash = await sha256(csv);
+        } catch (error) {
+          replayError = `独立重算失败：${error.message}`;
+        }
+        if (reportBytes && reportInput.reportHash === undefined) reportInput.reportHash = await sha256(reportBytes);
+        if (importId !== latestDataImport) return;
+        reportResult = verifyReportClaims({ ...reportInput, meta, plan, fresh, dataHash, replayError, evidenceError: err.message });
+      }
+    }
+    const mismatch = reportResult?.status === 'mismatch';
+    banner(mismatch ? reportMismatchTitle(reportResult) : '⚠️ 无法判定', escapeHtml(err.message));
+    if (reportResult) $('reproResult').innerHTML += renderReportVerification(reportResult);
+    setStatus(mismatch ? '复现包与记录不一致' : '复现包无法判定');
+    importFeedback(`${file.name} · ${err.message}`, 'bad');
+    toast(mismatch ? '复现包与记录不一致' : `复现包无法判定：${err.message}`, mismatch ? 'error' : 'warn');
   }
+}
+
+function renderReportVerification({ results, dataHash, reason, uncovered }) {
+  const labels = { ok: ['通过', 'ok'], mismatch: ['不符', 'bad'], unreproducible: ['无法判定', 'warn'] };
+  const cellValues = (refs, field) => refs.map((ref) => `<div>${escapeHtml(ref[field])}</div>`).join('') || '—';
+  const rows = results.map((result) => {
+    const [label, kind] = labels[result.verdict];
+    const firstRef = result.refs[0];
+    const locationLabel = firstRef ? escapeHtml(`${firstRef.stepId}.${firstRef.field}`) : '';
+    const locations = result.refs.map((ref) => `<div>第 ${ref.stepNumber} 步 <code>${escapeHtml(ref.stepId)}</code>
+      · ${escapeHtml(ref.label)} <code>${escapeHtml(ref.op)}</code> · <code>${escapeHtml(ref.field)}</code>
+      <details><summary>计算证据</summary><code>plan.json</code> / <code>run.json</code> 第 ${ref.stepNumber} 步
+      · 输出字段 <code>${escapeHtml(ref.outputPath)}</code><br>输入哈希 <code>${escapeHtml(ref.inputHash)}</code>
+      <br>输出哈希 <code>${escapeHtml(ref.outputHash)}</code></details></div>`).join('');
+    return `<tr data-claim="${escapeHtml(result.id)}" class="audit-row ${kind}" role="row">
+      <td role="cell">${escapeHtml(result.id)}</td><td role="cell">${escapeHtml(result.text || '—')}</td>
+      <td role="cell">${locations ? `<details class="evidence-detail">
+        <summary>计算证据 <code>${locationLabel}</code>${result.refs.length > 1 ? ` · ${result.refs.length} 个字段` : ''}</summary>
+        ${locations}
+      </details>` : '—'}</td>
+      <td class="num" role="cell">${cellValues(result.refs, 'declared')}</td><td class="num" role="cell">${cellValues(result.refs, 'actual')}</td>
+      <td role="cell"><span class="vchip ${kind}">${label}</span><div class="hint">${escapeHtml(result.reason)}</div></td></tr>`;
+  }).join('');
+  return `<h3>报告结论逐条验证</h3>
+    <div class="hint">核验范围为结论区内具有结构化证据的编号。</div>
+    ${dataHash ? `<details class="evidence-detail hint"><summary>原始数据 SHA-256</summary><code>data.csv</code> <code>${escapeHtml(dataHash)}</code></details>` : ''}
+    ${reason ? `<div class="hint">${escapeHtml(reason)}</div>` : ''}
+    ${uncovered.length ? `<div class="hint">未逐条核验的步骤：${uncovered.map(({ id, op }) =>
+      `<code>${escapeHtml(id)}</code>（${escapeHtml(op)}）`).join('、')}</div>` : ''}
+    ${rows ? `<div class="table-scroll" role="region" tabindex="0" aria-label="报告结论验证明细"><table class="audit-table verdict-table zip-claims" role="table">
+      <thead role="rowgroup"><tr role="row"><th>编号</th><th>报告原文</th><th>计算步骤与字段</th><th>声明值</th><th>独立重算值</th><th>判定</th></tr></thead>
+      <tbody role="rowgroup">${rows}</tbody></table></div>` : ''}`;
 }
 
 // ---------- 越界测试：看校验器怎么对付「坏计划」 ----------
@@ -260,7 +440,7 @@ $('advRun').addEventListener('click', () => {
       <span class="verdict-big">${allPass ? `✅ ${rejected} 条越界全部被拒，1 条合规照常放行` : '❌ 有反例没被拦住'}</span>
       <span class="hint">逐条过 validatePlan()，期望与实际一致才算通过</span>
     </div>
-    <table class="audit-table">
+    <div class="table-scroll" role="region" tabindex="0" aria-label="计划校验明细"><table class="audit-table">
       <thead><tr><th>#</th><th>模型可能给的指令</th><th>期望</th><th>实际</th><th>为什么</th></tr></thead>
       <tbody>${rows.map((r, i) => `<tr class="audit-row ${r.pass ? (r.rejected ? 'ok' : 'warn') : 'bad'}">
         <td class="idx">${i + 1}</td>
@@ -269,7 +449,7 @@ $('advRun').addEventListener('click', () => {
         <td><span class="vchip ${r.rejected ? 'bad' : 'ok'}">${r.rejected ? '已拒绝' : '放行'}</span></td>
         <td class="why">${escapeHtml(r.reason)}</td>
       </tr>`).join('')}</tbody>
-    </table>`;
+    </table></div>`;
   show('advResult', true);
   toast(allPass ? '9 条都符合预期' : '有反例没被拦住，得补校验', allPass ? 'ok' : 'error');
 });
@@ -311,7 +491,7 @@ function renderIntentChips() {
     const blocked = (it.need === 'group' && !hasGroup) || (it.need === 'filter' && !hasNumeric);
     const active = selectedOps.has(it.op);
     return `<button class="intent${active ? ' on' : ''}${it.danger ? ' danger' : ''}${blocked ? ' blocked' : ''}"
-      data-op="${it.op}" ${blocked ? 'disabled' : ''} title="${escapeHtml(it.hint)}">${it.label}</button>`;
+      data-op="${it.op}" aria-pressed="${active}" ${blocked ? 'disabled' : ''} title="${escapeHtml(it.hint)}">${it.label}</button>`;
   }).join('');
   const n = selectedOps.size;
   $('buildHint').textContent = !state.dataset
@@ -329,6 +509,7 @@ $('intentChips').addEventListener('click', (e) => {
   const op = btn.dataset.op;
   selectedOps.has(op) ? selectedOps.delete(op) : selectedOps.add(op);
   renderIntentChips();
+  [...$('intentChips').querySelectorAll('button')].find((button) => button.dataset.op === op)?.focus();
 });
 $('clearIntents').addEventListener('click', () => { selectedOps.clear(); renderIntentChips(); });
 
@@ -355,10 +536,8 @@ $('buildBtn').addEventListener('click', () => generateFromOptions());
 
 function generateFromOptions() {
   try {
-    const plan = buildPlanFromOptions();
-    state.plan = plan;
+    const plan = adoptPlan(buildPlanFromOptions());
     rememberPlan(plan);
-    renderPlan(plan);
     show('step3', true);
     $('step3').scrollIntoView({ behavior: 'smooth', block: 'start' });
     toast(`已生成 ${plan.steps.length} 步计划`, 'ok');
@@ -371,7 +550,11 @@ function generateFromOptions() {
 
 // ---------- 02-B 两种提需求方式切换 ----------
 function switchAskTab(which) {
-  document.querySelectorAll('#askTabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.ask === which));
+  document.querySelectorAll('#askTabs .tab').forEach((b) => {
+    const active = b.dataset.ask === which;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
   show('askOptions', which === 'options');
   show('askText', which === 'text');
 }
@@ -422,13 +605,30 @@ function buildPlanFromOptions() {
   return plan;
 }
 
+function invalidatePlanOperation() {
+  if (activePlanOperation?.compiling) {
+    $('compileHint').textContent = '';
+    $('compileBtn').disabled = false;
+  }
+  activePlanOperation = null;
+}
+
+function beginPlanOperation({ compiling = false } = {}) {
+  invalidatePlanOperation();
+  const operation = { compiling, sessionIsCurrent: captureDataSession() };
+  activePlanOperation = operation;
+  return () => activePlanOperation === operation && operation.sessionIsCurrent();
+}
+
 $('compileBtn').addEventListener('click', () => compilePlan());
 
 async function compilePlan() {
-  if (!state.dataset) return toast('先在「01 数据接入」里上传或粘贴 CSV', 'warn');
+  const { dataset } = state;
+  if (!dataset) return toast('先在「01 数据接入」里上传或粘贴 CSV', 'warn');
   const question = $('question').value.trim();
   if (!question) return toast('先写一句你想问的问题', 'warn');
   const key = localStorage.getItem('reprolab.llmKey') || '';
+  const isCurrent = beginPlanOperation({ compiling: true });
   $('compileHint').textContent = '编译中…';
   $('compileBtn').disabled = true;
   try {
@@ -436,29 +636,68 @@ async function compilePlan() {
     if (key) {
       try {
         plan = await compileByLLM({
-          dataset: state.dataset, question,
+          dataset, question,
           endpoint: localStorage.getItem('reprolab.llmEndpoint') || 'https://api.deepseek.com/chat/completions',
           apiKey: key,
         });
       } catch (err) {
+        if (!isCurrent()) return;
         $('compileHint').textContent = `LLM 编译失败（${err.message}），已降级为本地规则编译`;
-        plan = compileByRules(state.dataset, question);
+        plan = compileByRules(dataset, question);
       }
     } else {
-      plan = compileByRules(state.dataset, question);
+      plan = compileByRules(dataset, question);
     }
-    state.plan = plan;
+    if (!isCurrent()) return;
+    plan = adoptPlan(plan);
     rememberPlan(plan);
-    renderPlan(plan);
     $('compileHint').textContent = plan.engine === 'llm' ? 'LLM 编译通过白名单校验' : '本地规则编译（离线可复现）';
     show('step3', true);
     $('step3').scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (err) {
-    $('compileHint').textContent = '';
-    toast(`编译失败：${err.message}`, 'error');
+    if (isCurrent()) {
+      $('compileHint').textContent = '';
+      toast(`编译失败：${err.message}`, 'error');
+    }
   } finally {
-    $('compileBtn').disabled = false;
+    if (isCurrent()) invalidatePlanOperation();
   }
+}
+
+function adoptPlan(plan, { inheritPreviewConversions = true } = {}) {
+  if (inheritPreviewConversions && plan?.numericColumns === undefined) {
+    const forced = state.dataset.columns.filter((column) => column.forced).map((column) => column.name);
+    if (forced.length) plan = { ...plan, numericColumns: forced };
+  }
+  validatePlan(plan, state.sourceDataset);
+  const requested = new Set(plan.numericColumns ?? []);
+  const matchesPreview = state.dataset.columns.every((column) =>
+    column.forced ? requested.has(column.name) : !requested.has(column.name) || column.kind === 'number');
+  if (!matchesPreview) {
+    state.dataset = applyNumericColumns(state.sourceDataset, plan.numericColumns);
+    invalidateAuditResults();
+    renderProfile(state.dataset);
+    renderPreview(state.dataset);
+    fillColumnSelects();
+    renderIntentChips();
+  }
+  replacePlan(plan);
+  renderPlan(plan);
+  return plan;
+}
+
+function replacePlan(plan) {
+  invalidatePlanOperation();
+  activeRun = null;
+  state.plan = plan;
+  state.run = null;
+  state.claims = [];
+  show('step4', false);
+  show('step5', false);
+  $('hashBox').textContent = '';
+  clearAnalysisChecks();
+  syncRunButton();
+  syncAuditButtons();
 }
 
 function renderPlan(plan) {
@@ -470,13 +709,15 @@ function renderPlan(plan) {
   state.needsConfirm = needsConfirm;
   $('planList').innerHTML = plan.steps.map((s, i) => {
     const danger = s.op === 'drop_outliers';
+    const stepLabel = escapeHtml(labelOf(s.op));
+    const removeLabel = `从计划里删掉第 ${i + 1} 步：${stepLabel}`;
     const params = Object.entries(s.params || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('  ');
     return `<li class="${danger ? 'danger' : ''}">
       <div class="plan-row">
-        <span class="plan-op">${i + 1}. ${labelOf(s.op)}</span>${danger ? '<span class="tag-danger">需人工确认 · 会删数据</span>' : ''}
-        <button class="plan-del" data-index="${i}" title="从计划里删掉这一步">✕</button>
+        <span class="plan-op">${i + 1}. ${stepLabel}</span>${danger ? '<span class="tag-danger">需人工确认 · 会删数据</span>' : ''}
+        <button class="plan-del" data-index="${i}" aria-label="${removeLabel}" title="${removeLabel}">✕</button>
       </div>
-      <div class="plan-params">${s.id} · ${s.op} · ${params || '无参数'}</div>
+      <div class="plan-params">${escapeHtml(s.id)} · ${escapeHtml(s.op)} · ${escapeHtml(params || '无参数')}</div>
     </li>`;
   }).join('');
   $('planJson').textContent = JSON.stringify(plan, null, 2);
@@ -492,13 +733,10 @@ $('planList').addEventListener('click', (e) => {
   const idx = Number(btn.dataset.index);
   const steps = state.plan.steps.filter((_, i) => i !== idx);
   if (!steps.length) return toast('至少保留一步', 'warn');
-  state.plan = { ...state.plan, steps: steps.map((s, i) => ({ ...s, id: `s${i + 1}` })) };
-  // 结果对应的是旧计划，作废并提示重跑
-  state.run = null;
-  state.claims = [];
-  show('step4', false); show('step5', false);
-  $('hashBox').textContent = '';
+  replacePlan({ ...state.plan, steps: steps.map((s, i) => ({ ...s, id: `s${i + 1}` })) });
   renderPlan(state.plan);
+  const nextIndex = Math.min(idx, steps.length - 1);
+  $('planList').querySelector(`.plan-del[data-index="${nextIndex}"]`)?.focus({ focusVisible: true });
   toast(`已删掉第 ${idx + 1} 步，请重新执行`, 'ok');
 });
 
@@ -514,19 +752,14 @@ function labelOf(op) {
 
 $('confirmDestructive').addEventListener('change', syncRunButton);
 function syncRunButton() {
-  const needConfirm = state.needsConfirm && !$('confirmDestructive').checked;
-  $('runBtn').disabled = needConfirm;
-  $('runHint').textContent = needConfirm ? '勾选确认后才能执行（AI 不允许擅自删数据）' : '';
+  const needConfirm = state.plan && state.needsConfirm && !$('confirmDestructive').checked;
+  $('runBtn').disabled = !state.plan || !!activeRun || !!needConfirm;
+  $('runHint').textContent = activeRun ? '执行中…'
+    : needConfirm ? '勾选确认后才能执行（AI 不允许擅自删数据）' : '';
 }
 
-$('copyPlan').addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText($('planJson').textContent);
-    toast('计划 DSL 已复制', 'ok');
-  } catch {
-    toast('复制失败，请手动选中复制', 'warn');
-  }
-});
+$('copyPlan').addEventListener('click', () =>
+  copyWithNotice($('planJson').textContent, '计划 DSL 已复制', '复制失败，请手动选中复制'));
 
 // ---------- 最近计划（localStorage，最近 5 个） ----------
 const HISTORY_KEY = 'reprolab.planHistory';
@@ -536,7 +769,7 @@ function readHistory() {
 }
 
 function planSignature(p) {
-  return JSON.stringify(p.steps.map((s) => [s.op, s.params]));
+  return JSON.stringify([p.steps.map((s) => [s.op, s.params]), p.numericColumns ?? []]);
 }
 
 function rememberPlan(plan) {
@@ -568,14 +801,10 @@ $('planHistory').addEventListener('click', (e) => {
   const entry = readHistory()[Number(btn.dataset.restore)];
   if (!entry) return;
   try {
-    validatePlan(entry.plan, state.dataset);
+    adoptPlan(entry.plan, { inheritPreviewConversions: false });
   } catch (err) {
     return toast(`这份计划和当前数据对不上：${err.message}`, 'error');
   }
-  state.plan = entry.plan;
-  state.run = null;
-  show('step4', false); show('step5', false);
-  renderPlan(entry.plan);
   show('step3', true);
   $('planHistory').classList.add('hidden');
   toast('已恢复历史计划，点「执行计划」重算', 'ok');
@@ -595,24 +824,20 @@ $('importPlan').addEventListener('click', () => {
 
 $('planFile').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
+  e.target.value = '';
   if (!file) return;
+  const { dataset } = state;
+  if (!dataset) return toast('先载入数据，再导入计划', 'warn');
+  const isCurrent = beginPlanOperation();
   try {
     const raw = await file.text();
-    const plan = JSON.parse(raw);
-    validatePlan(plan, state.dataset); // 列名对不上、算子越界都会在这里被拦下
-    state.plan = plan;
-    state.run = null;
-    state.claims = [];
-    show('step4', false); show('step5', false);
-    $('hashBox').textContent = '';
+    if (!isCurrent()) return;
+    const plan = adoptPlan(JSON.parse(raw));
     rememberPlan(plan);
-    renderPlan(plan);
     show('step3', true);
     toast(`已导入 ${plan.steps.length} 步计划（已过白名单校验）`, 'ok');
   } catch (err) {
-    toast(`导入失败：${err.message}`, 'error');
-  } finally {
-    e.target.value = '';
+    if (isCurrent()) toast(`导入失败：${err.message}`, 'error');
   }
 });
 
@@ -630,13 +855,20 @@ function downloadText(filename, text, mime = 'text/plain') {
 // ---------- 03 执行 ----------
 $('runBtn').addEventListener('click', () => runPlan());
 
-async function runPlan() {
-  if (!state.plan) return;
-  $('runBtn').disabled = true;
-  $('runHint').textContent = '执行中…';
+async function runPlan({ afterUndo = false } = {}) {
+  const { plan, sourceDataset } = state;
+  if (!plan || !sourceDataset) return false;
+  const sessionIsCurrent = captureDataSession();
+  const task = {};
+  activeRun = task;
+  const isCurrent = () => activeRun === task && sessionIsCurrent() && state.plan === plan;
+  clearSensitivityCheck();
+  syncRunButton();
   try {
-    const run = await executePlan(state.plan, state.dataset);
-    const claims = buildClaims(state.plan, run.steps);
+    const run = await executePlan(plan, sourceDataset);
+    if (!isCurrent()) return false;
+    const claims = buildClaims(plan, run.steps);
+    clearAnalysisChecks();
     state.run = run;
     state.claims = claims;
     renderClaims(claims, run);
@@ -644,18 +876,25 @@ async function runPlan() {
     renderTimeline(run);
     renderChart(run);
     addChartActions();
-    $('hashBox').textContent = `产物总哈希：${run.artifactHash}`;
+    $('hashBox').textContent = (afterUndo ? '已撤回删除并按完整数据重算\n' : '') + `产物总哈希：${run.artifactHash}`;
     show('step4', true); show('step5', true);
     syncAuditButtons();
-    setStatus(`执行完成 · ${run.steps.length} 步 · 已留痕`, true);
-    $('runHint').textContent = '';
-    $('step4').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (afterUndo) {
+      setStatus('已撤回删除 · 已按原始数据重算', true);
+      toast('已撤回「剔除异常点」，结果按完整数据重新算过', 'ok');
+    } else {
+      setStatus(`执行完成 · ${run.steps.length} 步 · 已留痕`, true);
+      $('step4').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    return true;
   } catch (err) {
-    toast(`执行失败：${err.message}`, 'error');
-    $('runHint').textContent = '';
+    if (isCurrent()) toast(`${afterUndo ? '撤回' : '执行'}失败：${err.message}`, 'error');
+    return false;
   } finally {
-    $('runBtn').disabled = false;
-    syncRunButton();
+    if (activeRun === task) {
+      activeRun = null;
+      syncRunButton();
+    }
   }
 }
 
@@ -665,17 +904,22 @@ function renderClaims(claims, run) {
     const text = renderClaim(c, run.steps);
     const badges = c.refs.filter((r) => !derived.has(r.field)).map((r) => {
       const v = typeof r.value === 'number' ? Number(r.value.toFixed(4)) : r.value;
-      return `<span class="badge" data-step="${r.stepId}" title="点一下跳到对应步骤">${r.field} = ${v}</span>`;
+      return `<button type="button" class="badge" data-step="${escapeHtml(r.stepId)}" title="跳到对应计算步骤">${escapeHtml(r.field)} = ${escapeHtml(v)}</button>`;
     }).join('');
     const source = c.refs.map((r) => `${r.stepId}.${r.field}`).join(' · ');
-    return `<div class="claim"><p>${text}</p><div>${badges}</div>
-      <div class="claim-foot"><span class="verdict">${c.verdict}</span><span class="src">出处 ${source}</span></div></div>`;
+    return `<div class="claim"><p>${escapeHtml(text)}</p><div>${badges}</div>
+      <div class="claim-foot"><span class="verdict">${escapeHtml(c.verdict)}</span><span class="src">出处 ${escapeHtml(source)}</span></div></div>`;
   }).join('');
-  $('claims').querySelectorAll('.badge').forEach((el) => {
-    el.addEventListener('click', () => {
-      document.querySelectorAll('.timeline li').forEach((li) => li.classList.remove('active'));
-      const target = document.querySelector(`.timeline li[data-step="${el.dataset.step}"]`);
-      if (target) { target.classList.add('active'); target.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+  $('claims').querySelectorAll('.badge').forEach((badge) => {
+    badge.addEventListener('click', () => {
+      $('timeline').querySelectorAll('li[data-step]').forEach((step) => {
+        const active = step.dataset.step === badge.dataset.step;
+        step.classList.toggle('active', active);
+        if (active) {
+          step.focus?.({ preventScroll: true });
+          step.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      });
     });
   });
 }
@@ -708,36 +952,20 @@ async function undoDrop() {
   if (!state.plan || !state.run) return;
   const next = withoutDropOutliers(state.plan);
   if (!next) return toast('本次计划里没有可撤回的剔除步骤', 'warn');
-  const btn = $('undoDrop');
-  if (btn) btn.disabled = true;
-  try {
-    state.plan = next;
-    renderPlan(next); // 计划卡、确认门、DSL 同步
-    const run = await executePlan(next, state.dataset);
-    const claims = buildClaims(next, run.steps);
-    state.run = run;
-    state.claims = claims;
-    renderClaims(claims, run);
-    renderDropped(run);
-    renderTimeline(run);
-    renderChart(run);
-    addChartActions();
-    $('hashBox').textContent = `已撤回删除并按完整数据重算\n产物总哈希：${run.artifactHash}`;
-    $('recheckHint').textContent = '';
-    setStatus('已撤回删除 · 已按原始数据重算', true);
-    toast('已撤回「剔除异常点」，结果按完整数据重新算过', 'ok');
-  } catch (err) {
-    toast(`撤回失败：${err.message}`, 'error');
-  }
+  replacePlan(next);
+  renderPlan(next);
+  await runPlan({ afterUndo: true });
 }
 
 function renderTimeline(run) {
-  $('timeline').innerHTML = run.steps.map((s, i) => `
-    <li data-step="${s.id}">
-      <div class="t-head"><span>${i + 1}. ${s.label}</span><span>${s.ms} ms</span></div>
-      <div class="t-params">${Object.entries(s.params || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('  ') || '无参数'}</div>
+  $('timeline').innerHTML = run.steps.map((s, i) => {
+    const params = Object.entries(s.params || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join('  ');
+    return `<li data-step="${escapeHtml(s.id)}" tabindex="-1">
+      <div class="t-head"><span>${i + 1}. ${escapeHtml(s.label)}</span><span>${s.ms} ms</span></div>
+      <div class="t-params">${escapeHtml(params || '无参数')}</div>
       <div class="t-hash">输入 ${shortHash(s.inputHash, 12)} → 输出 ${shortHash(s.outputHash, 12)}</div>
-    </li>`).join('');
+    </li>`;
+  }).join('');
 }
 
 /** 被剔除的行在图上画成空心红点：一眼看出“删了什么” */
@@ -854,14 +1082,15 @@ function renderBars(items, { title, xLabel, yLabel, stepId, drill = null }) {
     const color = it.label === 'A' ? '#4da3ff' : it.label === 'B' ? '#7be0c4' : '#4da3ff';
     const drillAttrs = drill ? ` data-drill-col="${escapeHtml(drill.column)}" data-drill-value="${escapeHtml(String(it.label))}"` : '';
     const cursor = drill ? ' style="cursor:pointer"' : '';
-    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="4" fill="${color}" opacity=".85"${drillAttrs}${cursor}><title>${escapeHtml(String(it.label))}: ${it.value}${drill ? '（点击只看这一组）' : ''}</title></rect>
+    const keyboard = drill ? ` tabindex="0" role="button" aria-label="只看 ${escapeHtml(String(it.label))}"` : '';
+    return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="4" fill="${color}" opacity=".85"${drillAttrs}${cursor}${keyboard}><title>${escapeHtml(String(it.label))}: ${it.value}${drill ? '（点击只看这一组）' : ''}</title></rect>
       <text x="${(x + w / 2).toFixed(1)}" y="${(y - 6).toFixed(1)}" fill="#cbd6f2" font-size="10.5" text-anchor="middle">${fmtTick(it.value)}</text>
       <text x="${(x + w / 2).toFixed(1)}" y="${H - P + 16}" fill="#b9c6e8" font-size="10.5" text-anchor="middle"${drillAttrs}${cursor}>${escapeHtml(String(it.label))}</text>
       ${it.sub ? `<text x="${(x + w / 2).toFixed(1)}" y="${H - P + 30}" fill="#8fa0cc" font-size="9.5" text-anchor="middle">${it.sub}</text>` : ''}`;
   }).join('');
 
   $('chart').innerHTML = `
-    <svg viewBox="0 0 ${W} ${H}" width="100%" height="340" role="img" aria-label="${escapeHtml(title)}">
+    <svg viewBox="0 0 ${W} ${H}" width="100%" height="340" role="${drill ? 'group' : 'img'}" aria-label="${escapeHtml(title)}">
       ${grid}
       <line x1="${P}" y1="${H - P}" x2="${W - P}" y2="${H - P}" stroke="#24305a" />
       <line x1="${P}" y1="${P}" x2="${P}" y2="${H - P}" stroke="#24305a" />
@@ -869,7 +1098,7 @@ function renderBars(items, { title, xLabel, yLabel, stepId, drill = null }) {
       <text x="${W / 2}" y="${H - 6}" fill="#cbd6f2" font-size="12" text-anchor="middle">x：${escapeHtml(xLabel)}</text>
       <text x="${P - 42}" y="${P - 10}" fill="#cbd6f2" font-size="12">y：${escapeHtml(yLabel)}</text>
     </svg>
-    <div class="chart-note">${escapeHtml(title)}　·　来自步骤 ${stepId}</div>`;
+    <div class="chart-note">${escapeHtml(title)}　·　来自步骤 ${escapeHtml(stepId)}</div>`;
 }
 
 function fmtTick(v) {
@@ -922,45 +1151,100 @@ function renderScatterChart(run) {
       ${grid}
       <line x1="${P}" y1="${H - P}" x2="${W - P}" y2="${H - P}" stroke="#24305a" />
       <line x1="${P}" y1="${P}" x2="${P}" y2="${H - P}" stroke="#24305a" />
-      <text x="${W / 2}" y="${H - 6}" fill="#cbd6f2" font-size="12" text-anchor="middle">x：${x}</text>
-      <text x="${P - 42}" y="${P - 10}" fill="#cbd6f2" font-size="12">y：${transformY === 'ln' ? `ln ${y}` : y}</text>
+      <text x="${W / 2}" y="${H - 6}" fill="#cbd6f2" font-size="12" text-anchor="middle">x：${escapeHtml(x)}</text>
+      <text x="${P - 42}" y="${P - 10}" fill="#cbd6f2" font-size="12">y：${transformY === 'ln' ? 'ln ' : ''}${escapeHtml(y)}</text>
       ${dots}${dropDots}${fit}
     </svg>
     <div class="chart-note">${noteBits.join('　·　')}</div>`;
 }
 
 // ---------- 04 复现 ----------
+let latestAnalysisNotice = null;
+let latestRecheck = null;
+let latestSelfCheck = null;
+let latestSensitivity = null;
+
+function clearSensitivityCheck() {
+  latestSensitivity = null;
+  $('sensitivityBtn').ariaBusy = 'false';
+  $('sensBox').innerHTML = '';
+  show('sensBox', false);
+}
+
+function clearAnalysisChecks() {
+  clearSensitivityCheck();
+  latestAnalysisNotice = null;
+  latestRecheck = null;
+  latestSelfCheck = null;
+  $('recheckHint').textContent = '';
+  $('recheckHint').className = 'hint';
+  $('selfCheckBox').innerHTML = '';
+  show('selfCheckBox', false);
+}
+
+function captureAnalysisAction() {
+  const { rawCsv, dataset, sourceDataset, plan, run, claims } = state;
+  const sessionIsCurrent = captureDataSession();
+  const task = {
+    rawCsv, dataset, sourceDataset, plan, run, claims,
+    meta: { question: plan.question, engine: plan.engine },
+    isCurrent: () => sessionIsCurrent() && state.plan === plan && state.run === run,
+    canNotify: () => latestAnalysisNotice === task && task.isCurrent(),
+  };
+  latestAnalysisNotice = task;
+  return task;
+}
+
 $('recheckBtn').addEventListener('click', () => recheck());
 
 async function recheck() {
   if (!state.plan || !state.run) return toast('先执行一次计划', 'warn');
+  const task = captureAnalysisAction();
+  latestRecheck = task;
+  const isCurrent = () => latestRecheck === task && task.isCurrent();
   $('recheckHint').textContent = '重跑中…';
-  const again = await executePlan(state.plan, state.dataset);
-  const same = again.artifactHash === state.run.artifactHash;
-  $('recheckHint').textContent = same ? '✅ 逐位一致：同一数据 + 同一计划，产物哈希相同' : '❌ 不一致，请检查是否有随机或时间因素';
-  $('recheckHint').className = same ? 'hint ok' : 'hint bad';
-  $('hashBox').textContent = `首次：${state.run.artifactHash}\n重跑：${again.artifactHash}\n${same ? '两次哈希完全一致 —— 可复现性成立。' : '两次哈希不同。'}`;
-  toast(same ? '重跑一致，产物哈希逐位相同' : '重跑结果不一致', same ? 'ok' : 'error');
+  $('recheckHint').className = 'hint';
+  try {
+    const again = await executePlan(task.plan, task.sourceDataset);
+    if (!isCurrent()) return;
+    const same = again.artifactHash === task.run.artifactHash;
+    $('recheckHint').textContent = same ? '✅ 逐位一致：同一数据 + 同一计划，产物哈希相同' : '❌ 不一致，请检查是否有随机或时间因素';
+    $('recheckHint').className = same ? 'hint ok' : 'hint bad';
+    if (task.canNotify()) {
+      $('hashBox').textContent = `首次：${task.run.artifactHash}\n重跑：${again.artifactHash}\n${same ? '两次哈希完全一致 —— 可复现性成立。' : '两次哈希不同。'}`;
+      toast(same ? '重跑一致，产物哈希逐位相同' : '重跑结果不一致', same ? 'ok' : 'error');
+    }
+  } catch (err) {
+    if (!isCurrent()) return;
+    $('recheckHint').textContent = `重跑失败：${err.message}`;
+    $('recheckHint').className = 'hint bad';
+    if (task.canNotify()) toast($('recheckHint').textContent, 'error');
+  }
 }
 
 $('exportBtn').addEventListener('click', async () => {
   if (!state.run) return toast('先执行一次计划', 'warn');
-  const pkg = await buildReproducePackage({
-    rawCsv: state.rawCsv, dataset: state.dataset, plan: state.plan, run: state.run,
-    claims: state.claims,
-    meta: { question: state.plan.question, engine: state.plan.engine },
-    chartSvg: currentChartSvg(),
-  });
-  const bytes = zipStore(pkg.files, new Date());
-  const blob = new Blob([bytes], { type: 'application/zip' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `reprolab-${Date.now()}.zip`;
-  a.click();
-  URL.revokeObjectURL(url);
-  $('hashBox').textContent = `已导出 ${pkg.files.length} 个文件\n数据 SHA-256：${pkg.dataHash}\n产物哈希：${pkg.artifactHash}\n解压后执行 node verify.mjs 可离线自校验。`;
-  toast(`复现包已导出（${pkg.files.length} 个文件，含 verify.mjs）`, 'ok');
+  const task = captureAnalysisAction();
+  try {
+    const pkg = await buildReproducePackage({ ...task, chartSvg: currentChartSvg(), includeReportEvidence: true });
+    const bytes = zipStore(pkg.files, new Date());
+    const blob = new Blob([bytes], { type: 'application/zip' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `reprolab-${Date.now()}.zip`;
+      a.click();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    if (task.canNotify()) {
+      $('hashBox').textContent = `已导出 ${pkg.files.length} 个文件\n数据 SHA-256：${pkg.dataHash}\n产物哈希：${pkg.artifactHash}\n取出 verify.mjs 后，运行 node verify.mjs <复现包.zip> 校验原始 ZIP。`;
+      toast(`复现包已导出（${pkg.files.length} 个文件，含 verify.mjs）`, 'ok');
+    }
+  } catch (err) {
+    if (task.canNotify()) toast(`导出失败：${err.message}`, 'error');
+  }
 });
 
 // ---------- 界面内自校验复现包 ----------
@@ -974,27 +1258,25 @@ $('selfCheckBtn').addEventListener('click', () => selfCheck());
 
 async function selfCheck() {
   if (!state.run) return toast('先执行一次计划', 'warn');
+  const task = captureAnalysisAction();
+  latestSelfCheck = task;
+  const isCurrent = () => latestSelfCheck === task && task.isCurrent();
   const box = $('selfCheckBox');
   box.innerHTML = '<div class="hint">校验中…</div>';
   show('selfCheckBox', true);
   try {
-    const pkg = await buildReproducePackage({
-      rawCsv: state.rawCsv,
-      dataset: state.dataset,
-      plan: state.plan,
-      run: state.run,
-      claims: state.claims,
-      meta: { question: state.plan.question, engine: state.plan.engine },
-      chartSvg: currentChartSvg(),
-    });
+    const pkg = await buildReproducePackage(task);
+    if (!isCurrent()) return;
     const meta = JSON.parse(pkg.files.find((f) => f.name === 'meta.json').text);
-    const { checks, passed } = await verifyPackage({ rawCsv: state.rawCsv, plan: state.plan, run: state.run, meta });
-    box.innerHTML = `<div class="self-check-head"><b>${passed ? '✓ 全部通过' : '✗ 有不通过项'}</b><span class="hint">与导出的复现包里 verify.mjs 做同一套检查</span></div>` +
+    const { checks, passed } = await verifyPackage({ ...task, meta });
+    if (!isCurrent()) return;
+    box.innerHTML = `<div class="self-check-head"><b>${passed ? '✓ 全部通过' : '✗ 有不通过项'}</b><span class="hint">五项基础对账 · 导入 ZIP 可独立重算并核对执行证据</span></div>` +
       checks.map((c) => `<div class="self-check-row ${c.pass ? 'ok' : 'bad'}"><span>${c.pass ? 'PASS' : 'FAIL'}</span><span>${escapeHtml(c.name)}</span><span class="why">${escapeHtml(c.detail)}</span></div>`).join('');
-    toast(passed ? '自校验全部通过' : '自校验发现不一致', passed ? 'ok' : 'error');
+    if (task.canNotify()) toast(passed ? '自校验全部通过' : '自校验发现不一致', passed ? 'ok' : 'error');
   } catch (err) {
+    if (!isCurrent()) return;
     box.innerHTML = `<div class="hint bad">校验失败：${escapeHtml(err.message)}</div>`;
-    toast(`自校验失败：${err.message}`, 'error');
+    if (task.canNotify()) toast(`自校验失败：${err.message}`, 'error');
   }
 }
 
@@ -1002,16 +1284,23 @@ async function selfCheck() {
 $('sensitivityBtn').addEventListener('click', () => runSens());
 
 async function runSens() {
+  if (activeRun) return;
   if (!state.run || !state.plan) return toast('先执行一次计划', 'warn');
+  const task = captureAnalysisAction();
+  latestSensitivity = task;
+  const isCurrent = () => latestSensitivity === task && task.isCurrent();
+  const button = $('sensitivityBtn');
   const box = $('sensBox');
+  button.ariaBusy = 'true';
   box.innerHTML = '<div class="hint">逐个扰动参数、重跑中…</div>';
   show('sensBox', true);
   try {
-    const res = await runSensitivity({ dataset: state.dataset, plan: state.plan, baseline: state.run });
+    const res = await runSensitivity({ dataset: task.sourceDataset, plan: task.plan, baseline: task.run });
+    if (!isCurrent()) return;
     if (!res.variants.length) {
       // 计划里没有可调参数：给一条出路，而不是只弹个「没有」
-      const numeric = (state.dataset?.columns || []).filter((c) => c.kind === 'number');
-      const hasOutlier = state.plan.steps.some((s) => s.op === 'drop_outliers');
+      const numeric = task.dataset.columns.filter((c) => c.kind === 'number');
+      const hasOutlier = task.plan.steps.some((s) => s.op === 'drop_outliers');
       box.innerHTML = `<div class="self-check-head"><b>这个计划没有可调参数</b>
         <span class="hint">敏感性只能扰动「剔除倍数 k」「筛选阈值」「分箱数」这三类数值；现在这版计划是纯描述 / 相关 / 分组，没有数值可动。</span></div>
         <div class="row">
@@ -1021,13 +1310,21 @@ async function runSens() {
         </div>`;
       show('sensBox', true);
       const btn = $('sensAddOutlier');
-      if (btn) btn.addEventListener('click', () => addOutlierAndRetry());
-      toast('这个计划里没有可调的数值参数', 'warn');
+      if (btn) btn.addEventListener('click', () => { if (isCurrent()) return addOutlierAndRetry(); });
+      if (task.canNotify()) toast('这个计划里没有可调的数值参数', 'warn');
       return;
     }
-    const kind = { robust: 'ok', borderline: 'warn', fragile: 'bad' }[res.verdict];
-    const head = `<div class="self-check-head"><b class="${kind === 'bad' ? 'bad' : ''}">${res.verdict === 'robust' ? '✓ 结论稳健' : res.verdict === 'borderline' ? '△ 轻微敏感' : '✗ 结论不稳'}</b>
-      <span class="hint">${escapeHtml(verdictText(res.verdict))} · 最大漂移 ${(res.maxDrift * 100).toFixed(1)}% · 翻盘 ${res.flips} 处</span></div>`;
+    const verdict = res.verdict;
+    const { title, notice, tone } = {
+      none: { title: '无法判定稳定性', notice: '没有可判定的结论，不能据此认定稳定或不稳定', tone: 'warn' },
+      robust: { title: '✓ 结论稳健', notice: '结论稳健', tone: 'ok' },
+      borderline: { title: '△ 轻微敏感', notice: '结论轻微敏感', tone: 'ok' },
+      fragile: { title: '✗ 结论不稳', notice: '换参数后结论会变，得在报告里写明', tone: 'warn' },
+    }[verdict];
+    const detail = verdict === 'none' ? '没有可判的结论类数字' : verdictText(verdict);
+    const driftSummary = `最大漂移 ${(res.maxDrift * 100).toFixed(1)}% · 翻盘 ${res.flips} 处`;
+    const head = `<div class="self-check-head"><b class="${verdict === 'fragile' ? 'bad' : ''}">${title}</b>
+      <span class="hint">${escapeHtml(detail)} · ${driftSummary}${verdict === 'none' ? '（无可判项时的默认值）' : ''}</span></div>`;
 
     const wit = res.witnesses.slice(0, 4);
     const fmt = (v) => (v === null ? '—' : Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(4).replace(/0+$/, '').replace(/\.$/, ''));
@@ -1056,18 +1353,21 @@ async function runSens() {
     }).join('');
 
     box.innerHTML = `${head}
-      <table class="audit-table">
+      <div class="table-scroll" role="region" tabindex="0" aria-label="敏感性检验明细"><table class="audit-table">
         <thead><tr><th>换个什么参数</th>${wit.map((w) => `<th>${escapeHtml(w.label)}</th>`).join('')}<th>最大漂移</th><th>判定</th></tr></thead>
         <tbody>
           <tr class="audit-row"><td><b>原计划（基线）</b></td>${wit.map((w) => `<td class="num">${fmt(w.value)}</td>`).join('')}<td class="num">0%</td><td><span class="vchip ok">基准</span></td></tr>
           ${rows}
         </tbody>
-      </table>
+      </table></div>
       <div class="hint">只改这一个参数，数据、计划和算子都没动；每次重跑都重新执行，不是估算。标「过程量」的列（样本量、剔除点数）本来就会跟着变，不参与稳健性判定。</div>`;
-    toast(res.verdict === 'robust' ? '结论稳健' : res.verdict === 'borderline' ? '结论轻微敏感' : '换参数后结论会变，得在报告里写明', res.verdict === 'fragile' ? 'warn' : 'ok');
+    if (task.canNotify()) toast(notice, tone);
   } catch (err) {
+    if (!isCurrent()) return;
     box.innerHTML = `<div class="hint bad">敏感性检验失败：${escapeHtml(err.message)}</div>`;
-    toast(`敏感性检验失败：${err.message}`, 'error');
+    if (task.canNotify()) toast(`敏感性检验失败：${err.message}`, 'error');
+  } finally {
+    if (isCurrent()) button.ariaBusy = 'false';
   }
 }
 
@@ -1090,16 +1390,15 @@ async function addOutlierAndRetry() {
   if (!column) return toast('这份数据没有数值列，做不了剔除异常点', 'warn');
   const steps = [{ op: 'drop_outliers', params: { column, k: 1.5, confirm: true } }, ...state.plan.steps]
     .map((s, i) => ({ ...s, id: `s${i + 1}` }));
-  state.plan = { ...state.plan, steps, engine: state.plan.engine || 'options' };
-  state.run = null;
-  state.claims = [];
-  renderPlan(state.plan);
+  const plan = { ...state.plan, steps, engine: state.plan.engine || 'options' };
+  const sessionIsCurrent = captureDataSession();
+  replacePlan(plan);
+  renderPlan(plan);
   show('step3', true);
   // 用户点了这个按钮＝明确同意插入删数据的步骤，把闸门勾上再跑
   $('confirmDestructive').checked = true;
   syncRunButton();
-  await runPlan();
-  if (state.run) await runSens();
+  if (await runPlan() && sessionIsCurrent() && state.plan === plan) await runSens();
 }
 
 // ---------- 分析报告导出（HTML，可直接打印成 PDF） ----------
@@ -1113,9 +1412,13 @@ $('exportReport').addEventListener('click', () => {
 function analysisHtmlReport() {
   const run = state.run;
   const plan = state.plan;
-  const claims = state.claims.map((c) => ({ text: renderClaim(c, run.steps), verdict: c.verdict, refs: c.refs }));
+  const claims = state.claims.map((c) => ({ ...c, text: renderClaim(c, run.steps) }));
+  const uncovered = uncoveredReportSteps(run.steps, claims);
   const rowStyle = 'padding:8px 10px;border-bottom:1px solid #e3e7ef;text-align:left;vertical-align:top';
-  const claimsHtml = claims.map((c, i) => `<li style="margin-bottom:8px">${escapeHtml(c.text)}<div style="color:#5b6577;font-size:12px">出处：${c.refs.map((r) => `${r.stepId}.${r.field}`).join('、')}　判定：${escapeHtml(c.verdict)}</div></li>`).join('');
+  const claimsHtml = claims.map((c) => {
+    const source = c.refs.map((r) => `${r.stepId}.${r.field}`).join('、');
+    return `<li style="margin-bottom:8px"><b>[${escapeHtml(c.id)}]</b> ${escapeHtml(c.text)}<div style="color:#5b6577;font-size:12px">出处：${escapeHtml(source)}　判定：${escapeHtml(c.verdict)}</div></li>`;
+  }).join('');
   const stepsHtml = run.steps.map((s, i) => `<tr>
     <td style="${rowStyle}">${i + 1}</td>
     <td style="${rowStyle}">${escapeHtml(s.label)}</td>
@@ -1141,14 +1444,17 @@ footer{margin-top:28px;color:#8a93a5;font-size:12px}
 <div class="meta">数据 SHA-256 <code>${state.dataHash ? state.dataHash : '(见复现包)'}</code>　·　产物总哈希 <code>${run.artifactHash}</code></div>
 <h2>结论（每条都能回溯到计算步骤）</h2>
 <ol>${claimsHtml}</ol>
+${uncovered.length ? `<p>未逐条核验的步骤：${uncovered.map(({ id, op }) =>
+  `<code>${escapeHtml(id)}</code>（${escapeHtml(op)}）`).join('、')}</p>` : ''}
 <h2>步骤时间轴</h2>
 <table><thead><tr><th>#</th><th>算子</th><th>参数</th><th>输入哈希</th><th>输出哈希</th><th>耗时(ms)</th></tr></thead><tbody>${stepsHtml}</tbody></table>
 ${dropped.length ? `<h2>数据变更</h2><p>本次剔除了 ${dropped.length} 行原始数据（CSV 行号：${dropped.slice(0, 30).join(', ')}${dropped.length > 30 ? ' …' : ''}）。</p>` : ''}
 <h2>怎么复现</h2>
 <ol>
+<li>用同一次分析导出的复现 ZIP 逐条验证结论。ZIP 的 <code>report.md</code> 和 <code>claims.json</code> 使用与本报告相同的结论编号。</li>
 <li>把这份报告对应的 <code>data.csv</code> 和计划 JSON 导入 ReproLab，点「执行计划」，产物哈希应与上面一致；</li>
 <li>或者用命令行：<code>node cli.mjs check data.csv plan.json</code>，对比输出里的产物哈希；</li>
-<li>导出的复现包里带 <code>verify.mjs</code>，解压后 <code>node verify.mjs</code> 可离线自校验。</li>
+<li>从复现包取出 <code>verify.mjs</code>，运行 <code>node verify.mjs &lt;复现包.zip&gt;</code> 校验原始 ZIP。</li>
 </ol>
 <footer>由溯真 ReproLab 生成 · 纯浏览器计算，数据不出本机。</footer>
 </body></html>`;
@@ -1156,7 +1462,14 @@ ${dropped.length ? `<h2>数据变更</h2><p>本次剔除了 ${dropped.length} �
 
 // ---------- 重置 ----------
 $('resetBtn').addEventListener('click', () => {
-  state.rawCsv = ''; state.dataset = null; state.plan = null; state.run = null; state.claims = [];
+  beginDataImport();
+  state.rawCsv = ''; state.sourceDataset = null; state.dataset = null;
+  replacePlan(null);
+  state.dataHash = ''; state.dataName = '';
+  $('reproResult').innerHTML = '';
+  auditCase = null;
+  $('auditJson').value = '';
+  invalidateAuditResults();
   $('pasteInput').value = '';
   $('question').value = '';
   $('datasetInfo').innerHTML = '';
@@ -1164,19 +1477,17 @@ $('resetBtn').addEventListener('click', () => {
   $('dataProfile').innerHTML = '';
   show('dataProfile', false);
   show('dataPreview', false);
+  show('dataInspection', false);
   $('planList').innerHTML = '';
   $('claims').innerHTML = '';
   $('timeline').innerHTML = '';
   $('chart').innerHTML = '';
-  $('hashBox').textContent = '';
-  $('recheckHint').textContent = '';
   $('compileHint').textContent = '';
-  show('datasetInfo', false); show('step3', false); show('step4', false); show('step5', false);
+  show('datasetInfo', false); show('step3', false);
   selectedOps.clear();
-  state.run = null;
   renderIntentChips();
-  syncAuditButtons();
   setStatus('未载入数据');
+  importFeedback('');
   toast('已重置', 'ok');
 });
 
@@ -1188,8 +1499,13 @@ const STEP_IDS = ['step1', 'step2', 'step3', 'step4', 'step5'];
 
 function setMode(mode) {
   document.body.dataset.mode = mode;
-  document.querySelectorAll('#modeSwitch .mode').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  document.querySelectorAll('#modeSwitch .mode').forEach((b) => {
+    const active = b.dataset.mode === mode;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
   show('hero', mode !== 'audit');
+  $('dataInspection').open = mode !== 'audit';
   if (mode === 'audit') {
     show('step1', true); ['step2','step3','step4','step5'].forEach((id) => show(id, false));
     show('auditPanel', true);
@@ -1218,15 +1534,35 @@ $('heroStart').addEventListener('click', () => {
 
 $('heroAudit').addEventListener('click', () => {
   setMode('audit');
-  $('auditPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('csvPick').focus();
+  $('step1').scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
 
 // ---------- 审计 ----------
 let auditCase = null;
+let latestAudit = 0;
 
-async function loadAuditCase(data, source = 'JSON') {
+function captureAuditData() {
+  const { dataset, sourceDataset, dataHash, dataName } = state;
+  return { dataset, sourceDataset, dataHash, dataName };
+}
+
+function invalidateAuditResults() {
+  latestAudit += 1;
+  for (const id of ['auditCase', 'auditResult', 'auditBatch']) {
+    $(id).innerHTML = '';
+    show(id, false);
+  }
+  $('auditHint').textContent = '';
+  auditTask('等待');
+  $('auditRun').disabled = !state.dataset;
+  syncAuditButtons();
+}
+
+function loadAuditCase(data, source = 'JSON') {
   try {
     if (!data || !data.plan || !Array.isArray(data.claims)) throw new Error('审计案需要包含 plan 与 claims');
+    latestAudit += 1;
     auditCase = data;
     if (!state.dataset) {
       $('auditHint').textContent = '';
@@ -1247,6 +1583,7 @@ async function loadAuditCase(data, source = 'JSON') {
     show('auditResult', false);
     $('auditRun').disabled = false;
     $('auditHint').textContent = `已载入（${source}），可以开始审计`;
+    auditTask('等待');
   } catch (err) {
     $('auditHint').textContent = '';
     toast(`审计案载入失败：${err.message}`, 'error');
@@ -1261,29 +1598,47 @@ $('auditFile').addEventListener('change', async (e) => {
   const files = [...(e.target.files || [])];
   e.target.value = '';
   if (!files.length) return;
+  const auditedData = captureAuditData();
+  const auditId = ++latestAudit;
+  $('auditRun').disabled = !auditedData.dataset;
+  $('auditHint').textContent = '';
   if (files.length === 1) {
-    try { loadAuditCase(JSON.parse(await files[0].text()), files[0].name); }
-    catch { toast('不是合法的 JSON 文件', 'error'); }
+    try {
+      const text = await files[0].text();
+      if (auditId === latestAudit) {
+        const input = JSON.parse(text);
+        $('auditJson').value = JSON.stringify(input, null, 2);
+        loadAuditCase(input, files[0].name);
+      }
+    } catch {
+      if (auditId === latestAudit) toast('不是合法的 JSON 文件', 'error');
+    }
     return;
   }
   const cases = [];
   for (const f of files) {
-    try { cases.push({ ...JSON.parse(await f.text()), __file: f.name }); }
-    catch { toast(`${f.name} 不是合法 JSON，已跳过`, 'warn'); }
+    try {
+      const text = await f.text();
+      if (auditId !== latestAudit) return;
+      cases.push({ ...JSON.parse(text), __file: f.name });
+    } catch {
+      if (auditId !== latestAudit) return;
+      toast(`${f.name} 不是合法 JSON，已跳过`, 'warn');
+    }
   }
-  await runBatchAudit(cases);
+  await runBatchAudit(cases, auditedData, auditId);
 });
 
 /** 批量审计：一个实验室交来 N 份报告，一次全部重算并汇总 */
-let auditBatchDetail = [];
-
-async function runBatchAudit(cases) {
-  if (!state.dataset) return toast('先在「数据接入」载入这些报告对应的 CSV', 'warn');
+async function runBatchAudit(cases, auditedData, auditId) {
+  if (!auditedData.dataset) return toast('先在「数据接入」载入这些报告对应的 CSV', 'warn');
   if (!cases.length) return;
   $('auditHint').textContent = `批量重算 ${cases.length} 份…`;
+  auditTask('执行中');
   $('auditRun').disabled = true;
   show('auditCase', false);
   show('auditResult', false);
+  show('auditBatch', false);
   try {
     const entries = [];
     const details = [];
@@ -1295,34 +1650,37 @@ async function runBatchAudit(cases) {
         continue;
       }
       const { results, summary } = await auditReport({
-        dataset: state.dataset,
+        dataset: c.plan.numericColumns === undefined ? auditedData.dataset : auditedData.sourceDataset,
         plan: c.plan,
         claims: c.claims,
         expectedArtifactHash: c.expectedArtifactHash,
       });
+      if (auditId !== latestAudit) return;
       entries.push({ title, summary });
       details.push({ title, auditCase: c, results, summary });
     }
-    auditBatchDetail = details;
-    const summary = summarizeAudits(entries, { dataName: state.dataset.source || '' });
-    renderBatchAudit(summary);
+    const summary = summarizeAudits(entries, { dataName: auditedData.dataName });
+    renderBatchAudit(summary, details, auditedData, auditId);
     $('auditHint').textContent = summary.passed
       ? `${summary.reports} 份全部通过`
       : `${summary.failedReports} / ${summary.reports} 份存在问题`;
-    setStatus(`批量审计完成 · ${summary.reports} 份 · ${summary.claims} 条`, true);
+    setStatus(`批量审计完成 · ${summary.reports} 份 · ${summary.claims} 条`);
+    auditTask('已完成');
     toast(
       summary.passed ? `${summary.reports} 份报告全部可复现` : `${summary.failedReports} 份报告有问题：不符 ${summary.mismatch} 处、无法复现 ${summary.unreproducible} 条`,
       summary.passed ? 'ok' : 'warn',
     );
   } catch (err) {
+    if (auditId !== latestAudit) return;
+    auditTask('执行失败');
+    $('auditHint').textContent = err.message;
     toast(`批量审计失败：${err.message}`, 'error');
-    $('auditHint').textContent = '';
   } finally {
-    $('auditRun').disabled = false;
+    if (auditId === latestAudit) $('auditRun').disabled = false;
   }
 }
 
-function renderBatchAudit(summary) {
+function renderBatchAudit(summary, details, auditedData, auditId) {
   const rows = summary.entries.map((r, i) => {
     const kind = r.passed ? 'ok' : r.mismatch ? 'bad' : 'warn';
     return `<tr class="audit-row ${kind}">
@@ -1332,8 +1690,8 @@ function renderBatchAudit(summary) {
       <td class="num">${r.ok}</td>
       <td class="num">${r.mismatch}</td>
       <td class="num">${r.unreproducible}</td>
-      <td><span class="vchip ${r.passed ? 'ok' : 'bad'}">${r.passed ? '通过' : '不通过'}</span></td>
-      <td><button class="btn ghost" data-batch="${i}">看明细</button></td>
+      <td><span class="vchip ${kind}">${r.hashInvalid ? '声明哈希格式无效，无法判定' : r.passed ? '通过' : '不通过'}</span></td>
+      <td><button class="btn ghost" data-batch="${i}" aria-label="查看第 ${i + 1} 份报告明细">看明细</button></td>
     </tr>`;
   }).join('');
 
@@ -1341,13 +1699,16 @@ function renderBatchAudit(summary) {
     <div class="audit-summary ${summary.passed ? 'ok' : 'bad'}">
       <span class="verdict-big">${summary.passed
         ? `✅ ${summary.reports} 份报告全部可复现`
-        : `❌ ${summary.failedReports} / ${summary.reports} 份报告存在对不上的结论`}</span>
+        : `❌ ${summary.failedReports} / ${summary.reports} 份报告未通过审计`}</span>
       <span class="hint">共 ${summary.claims} 条结论 · 通过 ${summary.ok} · 不符 ${summary.mismatch} · 无法复现 ${summary.unreproducible}</span>
+      <details class="evidence-detail hint">
+        <summary>查看数据指纹</summary>${auditDataLabel(auditedData)}
+      </details>
     </div>
-    <table class="audit-table">
-      <thead><tr><th>#</th><th>报告</th><th>结论</th><th>通过</th><th>不符</th><th>无法复现</th><th>判定</th><th></th></tr></thead>
+    <div class="table-scroll" role="region" tabindex="0" aria-label="批量审计汇总"><table class="audit-table">
+      <thead><tr><th>#</th><th>报告</th><th>结论</th><th>通过</th><th>不符</th><th>无法复现</th><th>判定</th><th>操作</th></tr></thead>
       <tbody>${rows}</tbody>
-    </table>
+    </table></div>
     <div class="row">
       <button class="btn ghost" id="batchCopy">复制汇总（Markdown）</button>
       <button class="btn ghost" id="batchDownload">下载汇总（.md）</button>
@@ -1357,20 +1718,20 @@ function renderBatchAudit(summary) {
 
   $('auditBatch').querySelectorAll('[data-batch]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const item = auditBatchDetail[Number(btn.dataset.batch)];
+      const item = details[Number(btn.dataset.batch)];
       if (!item || !item.auditCase) return toast(item?.error || '这份报告的明细不可用', 'warn');
       loadAuditCase(item.auditCase, '批量里的这一份');
       $('auditJson').value = JSON.stringify(item.auditCase, null, 2);
-      runAudit();
+      renderAudit(item.results, item.summary, item.title, auditedData);
+      $('auditHint').textContent = auditVerdict(item.summary);
+      auditTask('已完成');
       $('auditResult').scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
   });
 
   const md = () => auditBatchToMarkdown({ summary });
-  $('batchCopy').addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(md()); toast('汇总已复制', 'ok'); }
-    catch { toast('复制失败，可用「下载汇总」', 'warn'); }
-  });
+  $('batchCopy').addEventListener('click', () =>
+    copyWithNotice(md(), '汇总已复制', '复制失败，可用「下载汇总」', () => auditId === latestAudit));
   $('batchDownload').addEventListener('click', () => {
     downloadText('批量审计汇总.md', md(), 'text/markdown;charset=utf-8');
     toast('汇总已下载', 'ok');
@@ -1433,7 +1794,7 @@ function auditCaseFromRun() {
     for (const r of c.refs) {
       const step = byId.get(r.stepId);
       const actual = resolveStepField(step, r.field);
-      if (typeof actual !== 'number') continue;
+      if (!Number.isFinite(actual)) continue;
       claims.push({ text: `${labelOf(step.op)} · ${r.field}`, stepId: r.stepId, field: r.field, value: actual });
     }
   }
@@ -1450,59 +1811,96 @@ function auditCaseFromRun() {
 $('auditRun').addEventListener('click', () => runAudit());
 
 async function runAudit() {
+  const auditedData = captureAuditData();
+  if (!auditedData.dataset) return toast('先在「数据接入」载入报告对应的 CSV', 'warn');
   const raw = ($('auditJson')?.value || '').trim();
   if (raw) {
     try { auditCase = JSON.parse(raw); }
     catch (e) { return toast(`审计案 JSON 不合法：${e.message}`, 'error'); }
   }
   if (!auditCase) return toast('先载入一份审计案', 'warn');
+  const { plan, claims, expectedArtifactHash } = auditCase;
+  const title = auditCase.title || '报告审计结果';
+  const auditId = ++latestAudit;
   $('auditRun').disabled = true;
   $('auditHint').textContent = '重算中…';
+  auditTask('执行中');
   try {
     const { results, summary } = await auditReport({
-      dataset: state.dataset,
-      plan: auditCase.plan,
-      claims: auditCase.claims,
-      expectedArtifactHash: auditCase.expectedArtifactHash,
+      dataset: plan?.numericColumns === undefined ? auditedData.dataset : auditedData.sourceDataset,
+      plan, claims, expectedArtifactHash,
     });
-    renderAudit(results, summary);
-    $('auditHint').textContent = summary.passed ? '全部通过' : '存在对不上的条目';
-    setStatus(`审计完成 · ${summary.total} 条`, true);
-    toast(summary.passed ? '报告全部通过' : `发现 ${summary.mismatch} 处不一致、${summary.unreproducible} 条无法复现`, summary.passed ? 'ok' : 'warn');
+    if (auditId !== latestAudit) return;
+    renderAudit(results, summary, title, auditedData);
+    $('auditHint').textContent = auditVerdict(summary);
+    setStatus(`审计完成 · ${summary.total} 条`);
+    auditTask('已完成');
+    const notice = summary.hashInvalid
+      ? '声明哈希格式无效，无法判定'
+      : summary.passed ? '报告全部通过' : `发现 ${summary.mismatch} 处不一致、${summary.unreproducible} 条无法复现`;
+    toast(notice, summary.passed ? 'ok' : 'warn');
   } catch (err) {
+    if (auditId !== latestAudit) return;
+    auditTask('执行失败');
+    $('auditHint').textContent = err.message;
     toast(`审计失败：${err.message}`, 'error');
-    $('auditHint').textContent = '';
   } finally {
-    $('auditRun').disabled = false;
+    if (auditId === latestAudit) $('auditRun').disabled = false;
   }
 }
 
-function renderAudit(results, summary) {
+function auditDataLabel({ dataset, dataName, dataHash }) {
+  return `数据集 ${escapeHtml(dataName)} · ${dataset.rowCount} 行 · 数据 SHA-256 <code>${escapeHtml(dataHash)}</code>`;
+}
+
+function auditVerdict(summary) {
+  if (summary.passed) return '全部通过';
+  if (summary.hashInvalid && summary.ok === summary.total) return '无法判定';
+  return '审计未通过';
+}
+
+function auditHashNote(summary) {
+  if (summary.hashInvalid) return '（声明哈希格式无效，无法判定）';
+  if (summary.hashMatches === null) return '';
+  return summary.hashMatches ? '（与报告声明一致）' : '（与报告声明不一致）';
+}
+
+function auditValueCells({ declared, actual }) {
+  const rounded = typeof actual === 'number' ? Number(actual.toFixed(6)) : actual;
+  return `<td class="num">${escapeHtml(declared === undefined ? '—' : declared)}</td><td class="num">${escapeHtml(rounded === undefined ? '—' : rounded)}</td>`;
+}
+
+function renderAudit(results, summary, title, auditedData) {
   const chip = { ok: ['通过', 'ok'], mismatch: ['不符', 'bad'], unreproducible: ['无法复现', 'warn'] };
   const rows = results.map((r, i) => {
     const [label, kind] = chip[r.verdict];
-    const declared = r.declared === undefined ? '—' : String(r.declared);
-    const actual = r.actual === undefined ? '—' : String(typeof r.actual === 'number' ? Number(r.actual.toFixed(6)) : r.actual);
-    return `<tr class="audit-row ${kind}">
-      <td class="idx">${i + 1}</td>
-      <td>${escapeHtml(r.text)}</td>
-      <td class="num">${declared}</td>
-      <td class="num">${actual}</td>
-      <td><span class="vchip ${kind}">${label}</span></td>
-      <td class="why">${escapeHtml(r.reason || '')}</td>
+    return `<tr class="audit-row ${kind}" role="row">
+      <td class="idx" role="cell">${i + 1}</td>
+      <td role="cell">${escapeHtml(r.text)}</td>
+      ${auditValueCells(r)}
+      <td role="cell"><span class="vchip ${kind}">${label}</span></td>
+      <td class="why" role="cell"><details class="evidence-detail">
+        <summary>计算证据 <code>${escapeHtml(r.stepId ?? '—')}.${escapeHtml(r.field ?? '—')}</code></summary>
+        ${escapeHtml(r.reason || '')}
+      </details></td>
     </tr>`;
   }).join('');
 
   $('auditResult').innerHTML = `
     <div class="audit-summary ${summary.passed ? 'ok' : 'bad'}">
-      <span class="verdict-big">${summary.passed ? '✅ 全部通过' : '❌ 存在对不上的结论'}</span>
-      <span class="hint">共 ${summary.total} 条 · 通过 ${summary.ok} · 不符 ${summary.mismatch} · 无法复现 ${summary.unreproducible}</span>
-      <span class="hint">重算产物哈希 <code>${shortHash(summary.artifactHash, 16)}</code>${summary.hashMatches === null ? '' : summary.hashMatches ? '（与报告声明一致）' : '（与报告声明不一致）'}</span>
+      <span class="verdict-big">${auditVerdict(summary)}</span>
+      <span class="verdict-counts">通过 ${summary.ok} · 不符 ${summary.mismatch} · 无法复现 ${summary.unreproducible}</span>
+      ${summary.hashInvalid || summary.hashMatches === false ? `<span class="vchip warn">${auditHashNote(summary)}</span>` : ''}
+      <details class="evidence-detail hint">
+        <summary>数据与产物指纹 · 共 ${summary.total} 条</summary>
+        <div>${auditDataLabel(auditedData)}</div>
+        <div>重算产物哈希 <code>${escapeHtml(summary.artifactHash)}</code>${auditHashNote(summary)}</div>
+      </details>
     </div>
-    <table class="audit-table">
-      <thead><tr><th>#</th><th>报告里的结论</th><th>报告值</th><th>重算值</th><th>判定</th><th>说明</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table>
+    <div class="table-scroll" role="region" tabindex="0" aria-label="审计结果明细"><table class="audit-table verdict-table audit-claims" role="table">
+      <thead role="rowgroup"><tr role="row"><th>#</th><th>报告里的结论</th><th>报告值</th><th>重算值</th><th>判定</th><th>说明</th></tr></thead>
+      <tbody role="rowgroup">${rows}</tbody>
+    </table></div>
     <div class="row">
       <button class="btn ghost" id="auditCopy">复制审计报告（Markdown）</button>
       <button class="btn ghost" id="auditExport">导出审计报告（HTML）</button>
@@ -1510,27 +1908,18 @@ function renderAudit(results, summary) {
     </div>`;
   show('auditResult', true);
 
-  $('auditCopy').addEventListener('click', async () => {
-    const md = auditToMarkdown({ title: auditCase?.title || '报告审计结果', summary, results });
-    try { await navigator.clipboard.writeText(md); toast('审计报告已复制', 'ok'); }
-    catch { toast('复制失败，可手动选中表格', 'warn'); }
-  });
+  $('auditCopy').addEventListener('click', () =>
+    copyWithNotice(auditToMarkdown({ title, summary, results }), '审计报告已复制', '复制失败，可手动选中表格'));
 
   $('auditExport').addEventListener('click', () => {
-    const html = auditHtmlReport({ title: auditCase?.title || '报告审计结果', summary, results, dataset: state.dataset });
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `审计报告-${new Date().toISOString().slice(0, 10)}.html`;
-    a.click();
-    URL.revokeObjectURL(url);
+    const html = auditHtmlReport({ title, summary, results, auditedData });
+    downloadText(`审计报告-${new Date().toISOString().slice(0, 10)}.html`, html, 'text/html');
     toast('审计报告已导出（可用浏览器打印成 PDF）', 'ok');
   });
 }
 
 /** 审计结果 → 可打印的独立 HTML（浅色，打印/存 PDF 都好看） */
-function auditHtmlReport({ title, summary, results, dataset }) {
+function auditHtmlReport({ title, summary, results, auditedData }) {
   const chip = {
     ok: ['通过', '#0f7b4f', '#e6f7ef'],
     mismatch: ['不符', '#b42318', '#fdecea'],
@@ -1538,11 +1927,8 @@ function auditHtmlReport({ title, summary, results, dataset }) {
   };
   const rows = results.map((r, i) => {
     const [label, color, bg] = chip[r.verdict];
-    const declared = r.declared === undefined ? '—' : String(r.declared);
-    const actual = r.actual === undefined ? '—' : String(typeof r.actual === 'number' ? Number(r.actual.toFixed(6)) : r.actual);
-    return `<tr><td>${i + 1}</td><td>${escapeHtml(r.text)}</td><td class="num">${declared}</td><td class="num">${actual}</td><td><span class="chip" style="color:${color};background:${bg}">${label}</span></td><td class="why">${escapeHtml(r.reason || '')}</td></tr>`;
+    return `<tr><td>${i + 1}</td><td>${escapeHtml(r.text)}</td>${auditValueCells(r)}<td><span class="chip" style="color:${color};background:${bg}">${label}</span></td><td class="why">${escapeHtml(r.reason || '')}</td></tr>`;
   }).join('');
-  const hashNote = summary.hashMatches === null ? '' : summary.hashMatches ? '（与报告声明一致）' : '（与报告声明不一致）';
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
 <style>
 body{font-family:"Segoe UI","Microsoft YaHei",sans-serif;max-width:960px;margin:40px auto;padding:0 24px;color:#1b2333}
@@ -1560,8 +1946,8 @@ footer{margin-top:28px;color:#8a93a5;font-size:12px}
 @media print{body{margin:0}}
 </style></head><body>
 <h1>${escapeHtml(title)}</h1>
-<div class="meta">审计时间 ${new Date().toLocaleString('zh-CN')}　·　数据集 ${dataset ? dataset.rowCount : '?'} 行　·　重算产物哈希 <code>${summary.artifactHash.slice(0, 24)}…</code>${hashNote}</div>
-<div class="banner" style="background:${summary.passed ? '#e6f7ef' : '#fdecea'};color:${summary.passed ? '#0f7b4f' : '#b42318'}">${summary.passed ? '✓ 全部通过' : '✗ 存在对不上的结论'}：共 ${summary.total} 条，通过 ${summary.ok} · 不符 ${summary.mismatch} · 无法复现 ${summary.unreproducible}</div>
+<div class="meta">审计时间 ${new Date().toLocaleString('zh-CN')}　·　${auditDataLabel(auditedData)}　·　重算产物哈希 <code>${summary.artifactHash.slice(0, 24)}…</code>${auditHashNote(summary)}</div>
+<div class="banner" style="background:${summary.passed ? '#e6f7ef' : '#fdecea'};color:${summary.passed ? '#0f7b4f' : '#b42318'}">${summary.passed ? '✓' : '⚠'} ${auditVerdict(summary)}：共 ${summary.total} 条，通过 ${summary.ok} · 不符 ${summary.mismatch} · 无法复现 ${summary.unreproducible}</div>
 <table><thead><tr><th>#</th><th>报告里的结论</th><th>报告值</th><th>重算值</th><th>判定</th><th>说明</th></tr></thead><tbody>${rows}</tbody></table>
 <footer>由溯真 ReproLab 生成：每条判定都用「原始数据 + 分析计划」重新执行得到，可用 reprolab 命令行复现。</footer>
 </body></html>`;
@@ -1574,13 +1960,11 @@ async function drillToGroup(column, value) {
   const dup = state.plan.steps.some((s) => s.op === 'filter_rows' && s.params.column === column && s.params.op === '==' && String(s.params.value) === String(value));
   if (dup) return toast(`计划里已经有「${column} = ${value}」这个筛选了`, 'warn');
   const steps = [{ op: 'filter_rows', params: { column, op: '==', value } }, ...state.plan.steps];
-  state.plan = {
+  replacePlan({
     ...state.plan,
     question: `${state.plan.question || ''}（只看 ${value}）`.trim(),
     steps: steps.map((s, i) => ({ ...s, id: `s${i + 1}` })),
-  };
-  state.run = null;
-  show('step4', false); show('step5', false);
+  });
   renderPlan(state.plan);
   toast(`已加筛选：${column} = ${value}，正在重算…`, 'ok');
   await runPlan();
@@ -1592,6 +1976,14 @@ function addChartActions() {
   if (!svg || el.querySelector('.chart-actions')) return;
   el.insertAdjacentHTML('beforeend', '<div class="chart-actions"><button class="btn ghost small" data-act="svg">下载 SVG</button><button class="btn ghost small" data-act="png">下载 PNG</button></div>');
 }
+
+$('chart').addEventListener('keydown', (event) => {
+  const bar = event.target.closest('[data-drill-value]');
+  if (bar && (event.key === 'Enter' || event.key === ' ')) {
+    event.preventDefault();
+    drillToGroup(bar.getAttribute('data-drill-col'), bar.getAttribute('data-drill-value'));
+  }
+});
 
 $('chart').addEventListener('click', async (e) => {
   // 先看是不是「点柱子下钻」，再处理下载按钮

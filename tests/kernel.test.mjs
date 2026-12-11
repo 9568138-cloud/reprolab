@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { licensedInput } from './input-fixtures.mjs';
 import { toDataset } from '../src/kernel/csv.js';
 import { executePlan, validatePlan, PlanError, canonicalArtifact } from '../src/kernel/index.js';
 import { compileByRules, buildClaims, renderClaim, withoutDropOutliers } from '../src/planner.js';
@@ -13,11 +13,10 @@ import { decodeTextBuffer } from '../src/kernel/decode.js';
 import { readZip, findEntry } from '../src/kernel/unzip.js';
 import { zipStore } from '../src/export/zip.js';
 
-const read = (f) => readFileSync(new URL(`../sample-data/${f}`, import.meta.url), 'utf8');
-const iris = read('iris.csv');
-const faithful = read('faithful.csv');
-const airpassengers = read('airpassengers.csv');
-const airquality = read('airquality.csv');
+const iris = licensedInput('sample-data/iris.csv').toString('utf8');
+const numericSample = licensedInput('sample-data/ccpp-at-v-272.csv').toString('utf8');
+const passengerTrips = licensedInput('sample-data/bitre-domestic-2001-2012.csv').toString('utf8');
+const syntheticMissing = licensedInput('tests/fixtures/synthetic-missing-153.csv').toString('utf8');
 const ds = (csv) => toDataset(csv);
 
 // ---------- 解析 ----------
@@ -79,7 +78,7 @@ test('规则编译：一句话能点亮 相关/剔除/出图', () => {
 });
 
 test('规则编译：分组类意图需要文本列，没有就跳过而不是报错', () => {
-  const plan = compileByRules(ds(faithful), '各组分别是什么水平');
+  const plan = compileByRules(ds(numericSample), '各组分别是什么水平');
   assert.ok(!plan.steps.some((s) => s.op === 'group_summary'), '没有文本列时不应生成分组步骤');
 });
 
@@ -121,13 +120,15 @@ test('两组检验：setosa 与 versicolor 花瓣长差异极显著', async () =
   assert.equal(o.significant, true);
 });
 
-test('缺失值盘点：airquality 的 Ozone 有 37 个缺失，相关性样本自动降到 116', async () => {
-  const d = ds(airquality);
+test('缺失值盘点：合成 O3 有 37 个缺失，相关性样本自动降到 116', async () => {
+  const d = ds(syntheticMissing);
+  assert.equal(d.rowCount, 153);
+  assert.equal(d.rows.filter(row => row[3] === '' || row[3] == null).length, 7);
   const run = await executePlan({
     version: 1,
     steps: [
-      { id: 's1', op: 'missing_report', params: { column: 'ozone_ppb' } },
-      { id: 's2', op: 'correlate', params: { x: 'temp_f', y: 'ozone_ppb' } },
+      { id: 's1', op: 'missing_report', params: { column: 'o3_index' } },
+      { id: 's2', op: 'correlate', params: { x: 'temperature_index', y: 'o3_index' } },
     ],
   }, d);
   assert.equal(run.steps[0].output.missing, 37);
@@ -135,8 +136,9 @@ test('缺失值盘点：airquality 的 Ozone 有 37 个缺失，相关性样本�
   assert.equal(run.steps[1].output.n, 116);
 });
 
-test('时间趋势：AirPassengers 明显上升', async () => {
-  const d = ds(airpassengers);
+test('时间趋势：BITRE 2001–2012 客运旅次明显上升', async () => {
+  const d = ds(passengerTrips);
+  assert.equal(d.rowCount, 144);
   const run = await executePlan({ version: 1, steps: [{ id: 's1', op: 'trend', params: { column: 'passengers' } }] }, d);
   const o = run.steps[0].output;
   assert.ok(o.slope > 0);
@@ -144,10 +146,11 @@ test('时间趋势：AirPassengers 明显上升', async () => {
 });
 
 test('直方图：各箱计数之和等于有效样本数', async () => {
-  const d = ds(faithful);
-  const run = await executePlan({ version: 1, steps: [{ id: 's1', op: 'histogram', params: { column: 'waiting_min', bins: 8 } }] }, d);
+  const d = ds(numericSample);
+  const run = await executePlan({ version: 1, steps: [{ id: 's1', op: 'histogram', params: { column: 'V', bins: 8 } }] }, d);
   const o = run.steps[0].output;
   assert.equal(o.n, 272);
+  assert.equal(o.bins.length, 8);
   assert.equal(o.bins.reduce((s, b) => s + b.count, 0), 272);
 });
 
@@ -241,7 +244,7 @@ test('审计：声明的产物哈希对不上时整体不通过', async () => {
     dataset: d,
     plan,
     claims: [{ text: 'n', stepId: 's1', field: 'n', value: 150 }],
-    expectedArtifactHash: 'deadbeef',
+    expectedArtifactHash: 'deadbeef'.repeat(8),
   });
   assert.equal(summary.hashMatches, false);
   assert.equal(summary.passed, false);

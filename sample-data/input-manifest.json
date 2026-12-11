@@ -1,0 +1,44 @@
+{
+  "sample-data/bitre-domestic-2001-2012.csv": {
+    "sha256": "167C54E20D18E1A5F67D5A9FC2018DEF6064115AB497DEC33D3E0BA64A112E8B",
+    "bytes": 2321,
+    "rows": 144,
+    "kind": "real",
+    "license": "CC BY 3.0 Australia",
+    "source": "https://data.gov.au/data/dataset/c5029f2a-39b3-4aef-8ae1-73e7962f6170/resource/c8c5774c-bfbc-498b-83b6-154a6545b1ca/download/dom_totals_web.csv",
+    "sourceSHA256": "DBC9912695DA0C3C9768B8D26C482D14493088CD0C8425A695A91DCF8EA9EFE9"
+  },
+  "sample-data/beijing-aotizhongxin-daily-2014.csv": {
+    "sha256": "B8BE0E71EB962AA2C50DE1367897B3439CF966A280236E4DBA61DBDEEF6122A2",
+    "bytes": 6176,
+    "rows": 153,
+    "kind": "real",
+    "license": "CC BY 4.0",
+    "source": "https://archive.ics.uci.edu/static/public/501/beijing+multi+site+air+quality+data.zip",
+    "sourceSHA256": "B04DA438B2F331AC0FFD45AEBDFEC0D20D2367FEB5F6948C4B1F7CE1191E33C4"
+  },
+  "sample-data/ccpp-at-v-272.csv": {
+    "sha256": "F1ADCF5F1598865642B96C3AFBE4A627575EF24775D07B25F0435FD1A7EF6FB8",
+    "bytes": 3731,
+    "rows": 272,
+    "kind": "real",
+    "license": "CC BY 4.0",
+    "source": "https://archive.ics.uci.edu/static/public/294/combined+cycle+power+plant.zip",
+    "sourceSHA256": "CC7B2A4977C0A44E8221C91D9A7E5746B3C68186CFF7E5C61C70AF6432B98C7A"
+  },
+  "tests/fixtures/synthetic-missing-153.csv": {
+    "sha256": "F58511107747623A836E0A8DC12290B17C1B01F9BC009288CA3A448B4C9FC509",
+    "bytes": 1958,
+    "rows": 153,
+    "kind": "synthetic",
+    "license": "MIT (ReproLab fixture)"
+  },
+  "sample-data/iris.csv": {
+    "sha256": "27AE50B33722DA23F76475E7FD89B5E0282574D3CCE570F1AE2D8773D596278B",
+    "bytes": 3728,
+    "rows": 150,
+    "kind": "real",
+    "license": "CC BY 4.0",
+    "source": "https://archive.ics.uci.edu/dataset/53/iris"
+  }
+}

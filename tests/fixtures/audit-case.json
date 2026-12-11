@@ -1,0 +1,82 @@
+{
+  "title": "70 城房价指数月度观察 · 报告草稿",
+  "note": "这不是 ReproLab 导出的包，是手写报告的结论条目；其中两条有问题。",
+  "plan": {
+    "version": 1,
+    "question": "北京与上海的二手住宅指数差异，以及新建与二手住宅指数的相关性",
+    "engine": "options",
+    "steps": [
+      {
+        "id": "s1",
+        "op": "describe",
+        "params": {
+          "column": "二手住宅指数"
+        }
+      },
+      {
+        "id": "s2",
+        "op": "group_summary",
+        "params": {
+          "groupBy": "城市",
+          "column": "二手住宅指数"
+        }
+      },
+      {
+        "id": "s3",
+        "op": "ttest",
+        "params": {
+          "groupBy": "城市",
+          "column": "二手住宅指数",
+          "groupA": "北京",
+          "groupB": "上海"
+        }
+      },
+      {
+        "id": "s4",
+        "op": "correlate",
+        "params": {
+          "x": "新建商品住宅指数",
+          "y": "二手住宅指数"
+        }
+      }
+    ]
+  },
+  "claims": [
+    {
+      "id": "c1",
+      "text": "2025 年新建商品住宅指数与二手住宅指数呈正相关（r = 0.419339）",
+      "stepId": "s4",
+      "field": "r",
+      "value": 0.419339
+    },
+    {
+      "id": "c2",
+      "text": "共覆盖 70 个城市",
+      "stepId": "s2",
+      "field": "groupCount",
+      "value": 70
+    },
+    {
+      "id": "c3",
+      "text": "2025 年北京减上海二手住宅环比指数均值差 -0.216667",
+      "stepId": "s3",
+      "field": "diff",
+      "value": -0.216667
+    },
+    {
+      "id": "c4",
+      "text": "共覆盖 71 个城市",
+      "stepId": "s2",
+      "field": "groupCount",
+      "value": 71
+    },
+    {
+      "id": "c5",
+      "text": "全样本环比指数均值 100.26（见附录三）",
+      "stepId": "s9",
+      "field": "mean",
+      "value": 100.26
+    }
+  ],
+  "expectedArtifactHash": "12a17357bf193459e7f1feb1ca73814f7cfed3bbea1c05f9c849db24d8d83d2e"
+}

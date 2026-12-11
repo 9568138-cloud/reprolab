@@ -111,6 +111,24 @@ export function withoutDropOutliers(plan) {
 
 /** 由执行结果生成结论卡；每个数字都绑定 stepId + 字段，前端据此校验 */
 export function buildClaims(plan, steps) {
+  return buildReportClaims(steps);
+}
+
+/** 保留每类原有首条编号，为后续同类步骤按执行位置分配独立编号。 */
+export function buildReportClaims(steps, { legacy = false, markUnavailableStats = true } = {}) {
+  const first = claimTemplates(steps);
+  if (legacy) return first;
+  const primary = new Map(first.map(({ id, refs }) => [id, refs[0].stepId]));
+  const extra = steps.flatMap((step, index) => claimTemplates([step], true, markUnavailableStats).flatMap((claim) => {
+    if (primary.get(claim.id) === step.id) return [];
+    if (primary.has(claim.id)) return [{ ...claim, id: `c${(index + 1) * 100 + Number(claim.id.slice(1))}` }];
+    primary.set(claim.id, step.id);
+    return [claim];
+  }));
+  return [...first, ...extra];
+}
+
+export function claimTemplates(steps, describeClaims = false, markUnavailableStats = true) {
   const claims = [];
   const byOp = (op) => steps.filter((s) => s.op === op);
   const corr = byOp('correlate')[0];
@@ -121,7 +139,7 @@ export function buildClaims(plan, steps) {
     const c = corr.output;
     claims.push({
       id: 'c1',
-      text: `${c.x} 与 ${c.transformY === 'ln' ? 'ln ' : ''}${c.y} 呈${c.strength}${c.direction}（r = {{r}}，n = {{n}}，{{pPhrase}}）`,
+      text: `${quoteClaimLiteral(c.x)} 与 ${c.transformY === 'ln' ? 'ln ' : ''}${quoteClaimLiteral(c.y)} 呈${c.strength}${c.direction}（r = {{r}}，n = {{n}}，{{pPhrase}}）`,
       refs: [
         { stepId: corr.id, field: 'r', value: c.r },
         { stepId: corr.id, field: 'n', value: c.n },
@@ -134,7 +152,7 @@ export function buildClaims(plan, steps) {
     const f = fit.output;
     claims.push({
       id: 'c2',
-      text: `拟合结果：${f.transformY === 'ln' ? 'ln ' : ''}${f.y} = {{intercept}} {{slopeSign}} {{absSlope}} × ${f.x}，R² = {{r2}}`,
+      text: `拟合结果：${f.transformY === 'ln' ? 'ln ' : ''}${quoteClaimLiteral(f.y)} = {{intercept}} {{slopeSign}} {{absSlope}} × ${quoteClaimLiteral(f.x)}，R² = {{r2}}`,
       refs: [
         { stepId: fit.id, field: 'intercept', value: f.intercept },
         { stepId: fit.id, field: 'slopeSign', value: f.slope < 0 ? '−' : '+' },
@@ -148,7 +166,7 @@ export function buildClaims(plan, steps) {
     const o = out.output;
     claims.push({
       id: 'c3',
-      text: `按 IQR（k = ${o.k}）检出 {{count}} 个异常点，已剔除 ${o.removed} 行${o.removed > 0 ? '（可撤回）' : ''}`,
+      text: `按 IQR（k = ${o.k}）检出 {{count}} 个异常点，已剔除 {{removed}} 行${o.removed > 0 ? '（可撤回）' : ''}`,
       refs: [{ stepId: out.id, field: 'removed', value: o.removed }, { stepId: out.id, field: 'count', value: o.outliers.length }],
       verdict: o.removed > 0 ? '需人工确认' : '无需处理',
     });
@@ -158,9 +176,9 @@ export function buildClaims(plan, steps) {
     const o = tt.output;
     claims.push({
       id: 'c4',
-      text: `${o.groupA} 与 ${o.groupB} 两组的 ${o.column} 均值差 = {{diffText}}（t = {{t}}，df = {{df}}，{{pPhrase}}）`,
+      text: `${quoteClaimLiteral(o.groupA)} 与 ${quoteClaimLiteral(o.groupB)} 两组的 ${quoteClaimLiteral(o.column)} 均值差 = {{diffText}}（t = {{t}}，df = {{df}}，{{pPhrase}}）`,
       refs: [
-        { stepId: tt.id, field: 'diffText', value: `${Number(o.diff.toFixed(4))}` },
+        { stepId: tt.id, field: 'diffText', value: Number(o.diff.toFixed(4)) },
         { stepId: tt.id, field: 't', value: o.t },
         { stepId: tt.id, field: 'df', value: o.df },
         { stepId: tt.id, field: 'pPhrase', value: o.p < 1e-4 ? 'p < 0.0001' : `p = ${Number(o.p.toFixed(4))}` },
@@ -174,9 +192,10 @@ export function buildClaims(plan, steps) {
     const o = gp.output;
     claims.push({
       id: 'c5',
-      text: `按 ${o.groupBy} 分组得到 {{groupCount}} 组，${o.column} 均值最高的是「${o.top.group}」（{{topMean}}，n = {{topN}}）`,
+      text: `按 ${quoteClaimLiteral(o.groupBy)} 分组得到 {{groupCount}} ${o.groupBy === '城市' ? '城' : '组'}，${quoteClaimLiteral(o.column)} 均值最高的是「{{topGroup}}」（{{topMean}}，n = {{topN}}）`,
       refs: [
         { stepId: gp.id, field: 'groupCount', value: o.groupCount },
+        { stepId: gp.id, field: 'topGroup', value: o.top.group },
         { stepId: gp.id, field: 'topMean', value: o.top.mean },
         { stepId: gp.id, field: 'topN', value: o.top.n },
       ],
@@ -189,7 +208,7 @@ export function buildClaims(plan, steps) {
     const o = fl.output;
     claims.push({
       id: 'c9',
-      text: `按 ${o.column} ${o.op} ${o.value} 筛选，保留 {{kept}} 行（排除 ${o.removed} 行）`,
+      text: `按 ${quoteClaimLiteral(o.column)} ${o.op} ${quoteClaimLiteral(o.value)} 筛选，保留 {{kept}} 行（排除 {{removed}} 行）`,
       refs: [{ stepId: fl.id, field: 'kept', value: o.kept }, { stepId: fl.id, field: 'removed', value: o.removed }],
       verdict: o.removed > 0 ? '已排除不满足条件的行' : '全部满足条件',
     });
@@ -200,7 +219,7 @@ export function buildClaims(plan, steps) {
     const o = tr.output;
     claims.push({
       id: 'c6',
-      text: `按记录顺序，${o.column} 每 100 行变化 {{per100}}（斜率 {{slope}}，R² = {{r2}}）`,
+      text: `按记录顺序，${quoteClaimLiteral(o.column)} 每 100 行变化 {{per100}}（斜率 {{slope}}，R² = {{r2}}）`,
       refs: [
         { stepId: tr.id, field: 'per100', value: o.per100 },
         { stepId: tr.id, field: 'slope', value: o.slope },
@@ -215,8 +234,10 @@ export function buildClaims(plan, steps) {
     const o = hs.output;
     claims.push({
       id: 'c7',
-      text: `${o.column} 的分布峰值落在 ${o.peak.from}–${o.peak.to} 区间（{{peakCount}} 条，占 {{peakPct}}%）`,
+      text: `${quoteClaimLiteral(o.column)} 的分布峰值落在 {{peakFrom}}–{{peakTo}} 区间（{{peakCount}} 条，占 {{peakPct}}%）`,
       refs: [
+        { stepId: hs.id, field: 'peakFrom', value: o.peak.from },
+        { stepId: hs.id, field: 'peakTo', value: o.peak.to },
         { stepId: hs.id, field: 'peakCount', value: o.peak.count },
         { stepId: hs.id, field: 'peakPct', value: Number(((o.peak.count / o.n) * 100).toFixed(1)) },
       ],
@@ -229,7 +250,7 @@ export function buildClaims(plan, steps) {
     const o = ms.output;
     claims.push({
       id: 'c8',
-      text: `${o.column} 共 {{missing}} 个缺失值（占总行数 {{ratePct}}%）`,
+      text: `${quoteClaimLiteral(o.column)} 共 {{missing}} 个缺失值（占总行数 {{ratePct}}%）`,
       refs: [
         { stepId: ms.id, field: 'missing', value: o.missing },
         { stepId: ms.id, field: 'ratePct', value: Number((o.rate * 100).toFixed(2)) },
@@ -238,12 +259,54 @@ export function buildClaims(plan, steps) {
     });
   }
 
+  const description = describeClaims && byOp('describe')[0];
+  if (description) {
+    const { column, stats } = description.output;
+    const refs = [{ stepId: description.id, field: 'stats.n', value: stats.n }];
+    const unavailable = [];
+    for (const [field, label] of [['mean', '均值'], ['median', '中位数'], ['min', '最小值'], ['max', '最大值']]) {
+      if (Number.isFinite(stats[field])) {
+        refs.push({ stepId: description.id, field: `stats.${field}`, value: stats[field] });
+      } else unavailable.push(label);
+    }
+    let text = `${quoteClaimLiteral(column)} 有 {{stats.n}} 个有效数值`;
+    if (Number.isFinite(stats.mean)) text += '，均值 {{stats.mean}}';
+    if (Number.isFinite(stats.median)) text += '，中位数 {{stats.median}}';
+    if (Number.isFinite(stats.min) && Number.isFinite(stats.max)) text += '，范围 {{stats.min}}–{{stats.max}}';
+    else if (Number.isFinite(stats.min)) text += '，最小值 {{stats.min}}';
+    else if (Number.isFinite(stats.max)) text += '，最大值 {{stats.max}}';
+    if (markUnavailableStats) {
+      for (const [field, label] of [['std', '标准差'], ['sum', '合计'], ['variance', '方差']]) {
+        if (!Number.isFinite(stats[field])) unavailable.push(label);
+      }
+      if (unavailable.length) text += `；无法判定：${unavailable.join('、')}`;
+    }
+    claims.push({
+      id: 'c10',
+      text,
+      refs,
+      verdict: '描述统计',
+    });
+  }
+
   return claims;
+}
+
+/** 数据中的标签按字面显示，只有模板中的占位符需要查找字段。 */
+export function quoteClaimLiteral(value) {
+  return String(value).replace(/[\\{]/g, '\\$&');
+}
+
+export function fillClaimTemplate(template, fieldValue, literal = (text) => text) {
+  return template.split(/(\\[\\{]|\{\{[\w.]+\}\})/g).map((piece, index) => {
+    if (index % 2 === 0) return literal(piece);
+    return piece.startsWith('\\') ? literal(piece[1]) : fieldValue(piece.slice(2, -2));
+  }).join('');
 }
 
 /** 渲染结论：{{field}} 必须能在 steps 里找到真实值，否则抛错（杜绝编数字） */
 export function renderClaim(claim, steps) {
-  return claim.text.replace(/\{\{(\w+)\}\}/g, (_, field) => {
+  return fillClaimTemplate(claim.text, (field) => {
     const ref = claim.refs.find((r) => r.field === field);
     if (!ref) throw new Error(`结论缺少引用字段：${field}`);
     const step = steps.find((s) => s.id === ref.stepId);
@@ -255,21 +318,25 @@ export function renderClaim(claim, steps) {
 }
 
 function resolveField(output, field) {
+  if (field.startsWith('stats.')) return output.stats?.[field.slice(6)];
   if (field === 'count') return output.outliers ? output.outliers.length : undefined;
   // 派生字段：仍从真实结果算，不允许凭空写
   if (field === 'slopeSign') return output.slope < 0 ? '−' : '+';
   if (field === 'absSlope') return Math.abs(output.slope);
   if (field === 'pPhrase') return output.p < 1e-4 ? 'p < 0.0001' : `p = ${Number(output.p.toFixed(4))}`;
   if (field === 'diffText') return Number(Number(output.diff).toFixed(4));
+  if (field === 'topGroup') return output.top?.group;
   if (field === 'topMean') return output.top?.mean;
   if (field === 'topN') return output.top?.n;
+  if (field === 'peakFrom') return output.peak?.from;
+  if (field === 'peakTo') return output.peak?.to;
   if (field === 'peakCount') return output.peak?.count;
   if (field === 'peakPct') return output.peak ? Number(((output.peak.count / output.n) * 100).toFixed(1)) : undefined;
   if (field === 'ratePct') return Number((output.rate * 100).toFixed(2));
   return output[field];
 }
 
-function formatNumber(v, field) {
+export function formatNumber(v, field) {
   if (typeof v !== 'number') return String(v);
   // p 值：小于 1e-4 一律写成 < 0.0001，避免显示成 “p = 0”
   if (field === 'p' && v < 1e-4) return '< 0.0001';

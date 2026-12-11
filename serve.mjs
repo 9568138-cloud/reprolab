@@ -1,9 +1,10 @@
 // 零依赖静态服务器：node serve.mjs [port]
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
-import { extname, join, normalize, resolve } from 'node:path';
+import { dirname, extname, join, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const root = resolve(new URL('.', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const root = dirname(fileURLToPath(import.meta.url));
 const port = Number(process.argv[2] || 5173);
 const MIME = {
   '.html': 'text/html; charset=utf-8',

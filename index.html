@@ -7,36 +7,69 @@
 <link rel="stylesheet" href="./src/styles.css" />
 </head>
 <body>
+<a class="skip-link" href="#workspace">跳到工作区</a>
 <header class="topbar">
   <div class="brand">
     <span class="logo">溯</span>
     <div>
       <h1>溯真 ReproLab</h1>
-      <p class="tagline">说一句话 → 编译成可审阅的分析计划 → 每条结论都能回溯到计算步骤</p>
+      <p class="tagline">可复现的数据分析与审计</p>
     </div>
   </div>
   <div class="topbar-right">
-    <nav class="modes" id="modeSwitch">
-      <button class="mode active" data-mode="analyze">分析</button>
-      <button class="mode" data-mode="audit">审计</button>
+    <nav class="modes" id="modeSwitch" aria-label="工作区模式">
+      <button class="mode active" data-mode="analyze" aria-pressed="true">分析</button>
+      <button class="mode" data-mode="audit" aria-pressed="false">审计</button>
     </nav>
     <button class="btn ghost" id="resetBtn" title="清空当前会话">重置</button>
     <div class="pill" id="statusPill">未载入数据</div>
   </div>
 </header>
 
-<main>
-  <section class="hero" id="hero">
-    <h2 class="hero-title">你的报告，经得起重算吗？</h2>
-    <p class="hero-sub">
-      一句话编译成可审阅的分析计划，每条结论都绑到具体计算步骤；换机器、换个人，
-      <b>产物哈希逐位一致</b>。别人写的报告，也能逐条审。
-    </p>
-    <div class="hero-actions">
-      <button class="btn primary" id="heroStart">从一份 CSV 开始</button>
-      <button class="btn" id="heroAudit">去审计一份报告</button>
-      <span class="hint">零依赖 · 断网可跑 · 数据不出本机 · 13 个白名单算子</span>
+<main id="workspace" tabindex="-1">
+  <section class="hero" id="hero" aria-labelledby="heroTitle">
+    <div>
+      <h2 class="hero-title" id="heroTitle">数据分析工作台</h2>
+      <p class="hero-sub">审阅分析计划，查看计算证据，导出可独立复现的结果。</p>
     </div>
+    <div class="hero-actions">
+      <button class="btn ghost" id="heroStart">从一份 CSV 开始</button>
+      <button class="btn ghost" id="heroAudit">去审计一份报告</button>
+    </div>
+  </section>
+
+  <section class="card" id="step1">
+    <div class="card-head">
+      <h2><span class="num">01</span>数据接入</h2>
+      <span class="hint">原始数据只读 · 记录 SHA-256</span>
+    </div>
+    <div class="grid-2">
+      <div class="dropzone" id="dropzone">
+        <input type="file" id="fileInput" accept=".csv,text/csv" hidden />
+        <input type="file" id="zipInput" accept=".zip,application/zip,application/x-zip-compressed" hidden />
+        <div class="import-actions">
+          <button type="button" class="btn primary" id="csvPick" aria-describedby="importHelp importStatus">选择 CSV</button>
+          <button type="button" class="btn" id="zipPick" aria-describedby="importHelp importStatus">选择复现包 ZIP</button>
+        </div>
+        <p class="hint" id="importHelp">也可拖入 CSV 或复现包。导入 ZIP 会重跑并核对证据。</p>
+      </div>
+      <div>
+        <label class="field-label" for="pasteInput">粘贴 CSV</label>
+        <textarea id="pasteInput" rows="4" placeholder="也可以直接粘贴 CSV 文本，第一行是表头，例如：&#10;group,value&#10;A,10.2&#10;B,20.1"></textarea>
+        <div class="row">
+          <button class="btn" id="loadPaste">导入粘贴内容</button>
+          <span class="hint">仓库 sample-data 提供可导入的样本。</span>
+        </div>
+      </div>
+    </div>
+    <p id="importStatus" class="import-status hint" role="status" aria-atomic="true"></p>
+    <div id="datasetInfo" class="dataset-info hidden"></div>
+    <div id="reproResult" class="hidden"></div>
+    <details id="dataInspection" class="data-inspection hidden" open>
+      <summary>数据体检与预览</summary>
+      <div id="dataProfile" class="profile hidden"></div>
+      <div id="dataPreview" class="preview hidden"></div>
+    </details>
   </section>
 
   <section class="card audit-card hidden" id="auditPanel">
@@ -44,21 +77,18 @@
       <h2><span class="num">A</span>结论审计</h2>
       <span class="hint">把报告里的结论逐条重算，告诉你哪条对不上</span>
     </div>
-    <p class="audit-lead">
-      上传一份<strong>别人的报告</strong>（或者你上个月自己写的），我用同一份数据把每条结论重算一遍：
-      <em>算得对的放行，对不上的标出来，算不出的说明为什么无法复现。</em>
-      需要两样东西：<b>上面载入的原始数据</b> + <b>一份审计案 JSON</b>（格式见 README）。
-      <b>一次导入多份</b>就是批量审计：一张表看完谁的报告经得起重算。
-    </p>
+    <p class="audit-lead">载入原始 CSV 后选择审计案。选择多份 JSON 将自动批量重算。</p>
     <div class="row">
       <input type="file" id="auditFile" accept=".json,application/json" multiple hidden />
       <button class="btn" id="auditPick">导入审计案 JSON（可多选）</button>
       <button class="btn ghost" id="auditFromRun" disabled title="拿刚才分析出来的结论生成一份审计案">用刚才的分析生成审计案</button>
       <button class="btn primary" id="auditRun" disabled>开始审计</button>
       <span class="hint" id="auditHint"></span>
+      <span class="task-state" id="auditTask" role="status" aria-atomic="true">审计任务：等待</span>
     </div>
     <details class="dsl" id="auditJsonWrap">
       <summary>审计案 JSON（可直接粘贴或编辑；改一个数字就能看它报不一致）</summary>
+      <label class="field-label" for="auditJson">审计案内容</label>
       <textarea id="auditJson" rows="10" spellcheck="false" placeholder="在这里粘贴审计案 JSON，或点上面「用刚才的分析生成审计案」自动填。"></textarea>
       <div class="row"><button class="btn ghost" id="auditUseJson">用这段 JSON 审计</button>
         <button class="btn ghost" id="auditTemplate">下载审计案模板</button><span class="hint">格式：{title, plan, claims:[{text, stepId, field, value}], expectedArtifactHash?}</span></div>
@@ -68,40 +98,14 @@
     <div id="auditResult" class="audit-result hidden"></div>
   </section>
 
-  <section class="card" id="step1">
-    <div class="card-head">
-      <h2><span class="num">01</span>数据接入</h2>
-      <span class="hint">CSV / 粘贴文本；原始层只读并记录 SHA-256</span>
-    </div>
-    <div class="grid-2">
-      <label class="dropzone" id="dropzone">
-        <input type="file" id="fileInput" accept=".csv,text/csv" hidden />
-        <strong>点击选择 CSV</strong>
-        <span>或把文件拖到这里</span>
-        <span class="hint">也支持拖入<strong>复现包 zip</strong>：用包里的数据+计划重跑一遍，和包里的记录对账</span>
-      </label>
-      <div>
-        <textarea id="pasteInput" rows="6" placeholder="也可以直接粘贴 CSV 文本，第一行是表头，例如：&#10;group,value&#10;A,10.2&#10;B,20.1"></textarea>
-        <div class="row">
-          <button class="btn" id="loadPaste">导入粘贴内容</button>
-          <span class="hint">支持自定义数据；仓库里的 sample-data 是公开真实数据集，可自行下载导入</span>
-        </div>
-      </div>
-    </div>
-    <div id="datasetInfo" class="dataset-info hidden"></div>
-    <div id="reproResult" class="hidden"></div>
-    <div id="dataProfile" class="profile hidden"></div>
-    <div id="dataPreview" class="preview hidden"></div>
-  </section>
-
   <section class="card" id="step2">
     <div class="card-head">
-      <h2><span class="num">02</span>提需求</h2>
-      <span class="hint">AI 只负责编译计划，不写代码、不碰数据</span>
+      <h2><span class="num">02</span>配置分析</h2>
+      <span class="hint">按选项生成或用文字编译计划</span>
     </div>
     <div class="tabs" id="askTabs">
-      <button class="tab active" data-ask="options">点选（推荐）</button>
-      <button class="tab" data-ask="text">写一句话</button>
+      <button class="tab active" data-ask="options" aria-pressed="true" aria-controls="askOptions">点选（推荐）</button>
+      <button class="tab" data-ask="text" aria-pressed="false" aria-controls="askText">写一句话</button>
     </div>
 
     <div id="askOptions">
@@ -132,6 +136,7 @@
     </div>
 
     <div id="askText" class="hidden">
+      <label class="field-label" for="question">分析问题</label>
       <input id="question" class="input" placeholder="例：新建商品住宅指数和二手住宅指数相关吗？北京和上海的二手住宅指数差多少？" />
       <div class="row">
         <button class="btn primary" id="compileBtn">编译分析计划</button>
@@ -142,7 +147,9 @@
     <details class="dsl" id="llmWrap">
       <summary>配置 LLM（可选）：一句话交给模型编译，输出仍要过白名单校验</summary>
       <div id="llmBox" class="llm-box">
+        <label class="field-label" for="llmEndpoint">LLM 服务地址</label>
         <input id="llmEndpoint" class="input" value="https://api.deepseek.com/chat/completions" />
+        <label class="field-label" for="llmKey">DeepSeek API Key</label>
         <input id="llmKey" class="input" type="password" placeholder="DeepSeek API Key（只存在浏览器 localStorage，不外传）" />
         <div class="row">
           <button class="btn ghost" id="saveLLM">保存</button>
@@ -154,7 +161,7 @@
 
   <section class="card hidden" id="step3">
     <div class="card-head">
-      <h2><span class="num">03</span>分析计划（人工确认闸门）</h2>
+      <h2><span class="num">03</span>审阅分析计划</h2>
       <span class="hint" id="planEngine"></span>
     </div>
     <ol class="plan-list" id="planList"></ol>
@@ -164,7 +171,7 @@
     </div>
     <div class="row">
       <button class="btn primary" id="runBtn" disabled>执行计划</button>
-      <span class="hint" id="runHint"></span>
+      <span class="hint" id="runHint" role="status"></span>
     </div>
     <details class="dsl">
       <summary>查看计划 DSL（AI 只能输出这个结构，越界即拒绝执行）</summary>
@@ -190,21 +197,22 @@
 
   <section class="card hidden" id="step4">
     <div class="card-head">
-      <h2><span class="num">04</span>结果：结论 → 步骤 → 原始数据</h2>
-      <span class="hint">点任何一个数字徽章，跳到它的计算步骤</span>
+      <h2><span class="num">04</span>分析结果</h2>
+      <span class="hint">选择证据字段可定位到对应步骤</span>
     </div>
-    <div id="claims" class="claims"></div>
     <div id="droppedBox" class="dropped-box hidden"></div>
-    <div class="grid-2">
-      <div>
-        <h3 class="sub">步骤时间轴</h3>
-        <ol class="timeline" id="timeline"></ol>
+    <div class="grid-2 results-grid">
+      <div class="result-column">
+        <h3 class="sub">结论</h3>
+        <div id="claims" class="claims"></div>
       </div>
-      <div>
-        <h3 class="sub">图</h3>
+      <div class="result-column">
+        <h3 class="sub">图表</h3>
         <div id="chart" class="chart"></div>
       </div>
     </div>
+    <h3 class="sub">计算步骤</h3>
+    <ol class="timeline" id="timeline"></ol>
   </section>
 
   <section class="card hidden" id="step5">
@@ -213,14 +221,19 @@
       <span class="hint">同一数据 + 同一计划 → 产物哈希逐位一致</span>
     </div>
     <div class="row">
-      <button class="btn" id="recheckBtn">重跑一致性校验</button>
-      <button class="btn primary" id="exportBtn">导出复现包（zip）</button>
-      <button class="btn ghost" id="exportReport">导出分析报告（HTML）</button>
-      <button class="btn ghost" id="selfCheckBtn">在界面里自校验复现包</button>
-      <button class="btn" id="sensitivityBtn">结论稳不稳？（敏感性）</button>
-      <span class="hint" id="recheckHint"></span>
+      <button class="btn primary" id="exportBtn">导出复现包（ZIP）</button>
+      <button class="btn" id="exportReport">导出分析报告（HTML）</button>
     </div>
-    <pre id="hashBox" class="hashbox"></pre>
+    <div class="row verification-actions" aria-label="校验工具" role="group">
+      <button class="btn ghost" id="recheckBtn">重跑一致性校验</button>
+      <button class="btn ghost" id="selfCheckBtn">自校验复现包</button>
+      <button class="btn ghost" id="sensitivityBtn">敏感性检验</button>
+      <span class="hint" id="recheckHint" role="status"></span>
+    </div>
+    <details class="dsl">
+      <summary>产物哈希</summary>
+      <pre id="hashBox" class="hashbox"></pre>
+    </details>
     <div id="selfCheckBox" class="self-check hidden"></div>
     <div id="sensBox" class="self-check hidden"></div>
   </section>

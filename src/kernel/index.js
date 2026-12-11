@@ -1,6 +1,7 @@
 // 计划 DSL：校验 + 执行。AI 只能产出这套结构，超出即拒绝执行。
 import { OPERATORS, DESTRUCTIVE } from './ops.js';
 import { sha256, stableStringify } from './hash.js';
+import { applyNumericColumns, validateNumericColumns } from './profile.js';
 
 export const DSL_VERSION = 1;
 
@@ -10,6 +11,8 @@ export class PlanError extends Error {}
 export function validatePlan(plan, dataset) {
   const errors = [];
   if (!plan || typeof plan !== 'object') throw new PlanError('计划必须是对象');
+  try { validateNumericColumns(plan.numericColumns, dataset); }
+  catch (err) { errors.push(err.message); }
   // steps 先归一化：缺失/非数组时只报错，不要在下面按数组取值时抛 TypeError
   const steps = Array.isArray(plan.steps) ? plan.steps : [];
   if (plan.version !== DSL_VERSION) errors.push(`version 必须是 ${DSL_VERSION}`);
@@ -62,6 +65,7 @@ export function canonicalArtifact(plan, steps, excludedRows) {
     plan: {
       version: plan.version,
       question: plan.question || '',
+      ...(plan.numericColumns?.length ? { numericColumns: plan.numericColumns } : {}),
       steps: plan.steps.map((s) => ({ id: s.id, op: s.op, params: s.params || {} })),
     },
     outputs: steps.map((s) => ({ id: s.id, op: s.op, output: s.output })),
@@ -73,21 +77,18 @@ export function canonicalArtifact(plan, steps, excludedRows) {
 export async function executePlan(plan, dataset) {
   validatePlan(plan, dataset);
   const steps = [];
-  const state = { dataset, excludedRows: [], droppedRows: [], filteredRows: [], transforms: [] };
+  const state = { dataset: applyNumericColumns(dataset, plan.numericColumns), excludedRows: [], droppedRows: [], filteredRows: [], transforms: [] };
   const inputHashes = [];
 
   for (const step of plan.steps) {
-    const inputSnapshot = snapshot(state);
+    const inputSnapshot = executionSnapshot(state);
     const inputHash = await sha256(stableStringify(inputSnapshot));
     const t0 = performanceNow();
     const output = OPERATORS[step.op].run(state, step.params || {});
     const ms = Math.max(0, performanceNow() - t0);
     const outputHash = await sha256(stableStringify(output));
 
-    if (output.excludedRows) state.excludedRows = output.excludedRows;
-    if (output.droppedRows) state.droppedRows = output.droppedRows;
-    if (output.filteredRows) state.filteredRows = output.filteredRows;
-    if (output.transform === 'ln') state.transforms.push({ column: output.column, transform: 'ln' });
+    advanceExecutionState(state, output);
 
     steps.push({
       id: step.id,
@@ -115,13 +116,21 @@ export async function executePlan(plan, dataset) {
   };
 }
 
-function snapshot(state) {
+/** 供执行内核与离线证据对账共用，保持既有步骤哈希口径。 */
+export function executionSnapshot(state) {
   return {
     rows: state.dataset.rows.length,
     columns: state.dataset.columns.map((c) => `${c.name}:${c.kind}`),
     excludedRows: [...(state.excludedRows || [])].sort((a, b) => a - b),
     transforms: state.transforms,
   };
+}
+
+export function advanceExecutionState(state, output) {
+  if (output.excludedRows) state.excludedRows = output.excludedRows;
+  if (output.droppedRows) state.droppedRows = output.droppedRows;
+  if (output.filteredRows) state.filteredRows = output.filteredRows;
+  if (output.transform === 'ln') state.transforms.push({ column: output.column, transform: 'ln' });
 }
 
 function performanceNow() {

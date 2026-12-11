@@ -8,15 +8,19 @@ export function stableStringify(value) {
 
 const enc = new TextEncoder();
 
-/** 浏览器用 WebCrypto；Node 用 node:crypto —— 两边结果必须一致 */
-export async function sha256(text) {
-  const bytes = enc.encode(text);
+/** @param {string|Uint8Array} input 文本用 UTF-8 编码，文件字节直接校验 */
+export async function sha256(input) {
+  const bytes = typeof input === 'string' ? enc.encode(input) : input;
   if (globalThis.crypto?.subtle) {
     const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
     return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
   }
   const { createHash } = await import('node:crypto');
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+export function isSha256(value) {
+  return typeof value === 'string' && value.length === 64 && /^[0-9a-f]+$/i.test(value);
 }
 
 export function shortHash(h, n = 8) {

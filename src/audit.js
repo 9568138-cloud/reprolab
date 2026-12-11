@@ -6,6 +6,7 @@
 //
 // 依赖内核的确定性执行：同一数据 + 同一计划 → 同一产物哈希，所以「重算」是可信的。
 import { executePlan } from './kernel/index.js';
+import { isSha256 } from './kernel/hash.js';
 
 // 报告里的数字通常四舍五入到 4 位，允许 0.1% 的相对误差；
 // 人为改数（比如 -0.9585 写成 -0.9635）差异远大于此，仍然会被抓住。
@@ -15,7 +16,12 @@ const DEFAULT_TOL = 1e-3;
 export function resolveStepField(step, field) {
   if (!step || !step.output) return undefined;
   if (field === 'count') return Array.isArray(step.output.outliers) ? step.output.outliers.length : undefined;
-  return step.output[field];
+  if (Object.hasOwn(step.output, field)) return step.output[field];
+  if (typeof field === 'string' && field.startsWith('stats.')) {
+    const name = field.slice('stats.'.length);
+    if (step.output.stats && Object.hasOwn(step.output.stats, name)) return step.output.stats[name];
+  }
+  return undefined;
 }
 
 /** 数值按相对容差比较，非数值按字符串严格比较 */
@@ -57,8 +63,14 @@ export async function auditReport({ dataset, plan, claims, expectedArtifactHash,
       return { ...base, verdict: 'unreproducible', reason: `计划里没有步骤 ${claim.stepId}`, actual: undefined, diff: null };
     }
     const actual = resolveStepField(step, claim.field);
-    if (actual === undefined || actual === null) {
+    if (actual === undefined) {
       return { ...base, verdict: 'unreproducible', reason: `步骤 ${claim.stepId} 没有字段 ${claim.field}`, actual, diff: null };
+    }
+    if (actual === null || (typeof actual === 'number' && !Number.isFinite(actual))) {
+      return { ...base, verdict: 'unreproducible', reason: `步骤 ${claim.stepId} 的字段 ${claim.field} 无可用结果`, actual, diff: null };
+    }
+    if (claim.value === undefined || claim.value === null || (typeof claim.value === 'number' && !Number.isFinite(claim.value))) {
+      return { ...base, verdict: 'unreproducible', reason: '结论缺少可比较的声明值', actual, diff: null };
     }
     const cmp = compareValue(claim.value, actual, tol);
     const textCheck = typeof claim.value === 'number' ? textMatchesValue(base.text, claim.value, tol) : { checked: false, ok: true };
@@ -82,7 +94,10 @@ export async function auditReport({ dataset, plan, claims, expectedArtifactHash,
     };
   });
 
-  const hashMatches = expectedArtifactHash ? expectedArtifactHash === run.artifactHash : null;
+  // 缺省或模板中的空串表示未声明，其他值必须是合法 SHA-256。
+  const hasHash = expectedArtifactHash !== undefined && expectedArtifactHash !== '';
+  const hashInvalid = hasHash && !isSha256(expectedArtifactHash);
+  const hashMatches = hasHash && !hashInvalid ? expectedArtifactHash.toLowerCase() === run.artifactHash : null;
 
   const summary = {
     total: results.length,
@@ -91,7 +106,8 @@ export async function auditReport({ dataset, plan, claims, expectedArtifactHash,
     unreproducible: results.filter((r) => r.verdict === 'unreproducible').length,
     artifactHash: run.artifactHash,
     hashMatches,
-    passed: results.every((r) => r.verdict === 'ok') && hashMatches !== false,
+    hashInvalid,
+    passed: results.every((r) => r.verdict === 'ok') && !hashInvalid && hashMatches !== false,
   };
   return { run, results, summary };
 }
@@ -142,7 +158,8 @@ export function auditToMarkdown({ title = '报告审计结果', summary, results
     `- 条目：${summary.total}（通过 ${summary.ok} / 不符 ${summary.mismatch} / 无法复现 ${summary.unreproducible}）`,
     `- 重算产物哈希：\`${summary.artifactHash}\``,
   ];
-  if (summary.hashMatches !== null) lines.push(`- 报告声明哈希：${summary.hashMatches ? '一致' : '**不一致**'}`);
+  if (summary.hashInvalid) lines.push('- 声明哈希格式无效，无法判定');
+  else if (summary.hashMatches !== null) lines.push(`- 报告声明哈希：${summary.hashMatches ? '一致' : '**不一致**'}`);
   lines.push('', '| # | 结论 | 报告值 | 重算值 | 判定 |', '| --: | :-- | --: | --: | :-- |');
   results.forEach((r, i) => {
     lines.push(`| ${i + 1} | ${r.text.replace(/\|/g, '\\|')} | ${fmt(r.declared)} | ${r.actual === undefined ? '—' : fmt(r.actual)} | ${badge[r.verdict]} |`);
@@ -169,6 +186,7 @@ export function summarizeAudits(entries, { dataName = '' } = {}) {
       passed: !!s.passed,
       artifactHash: s.artifactHash || '',
       hashMatches: s.hashMatches === undefined ? null : s.hashMatches,
+      hashInvalid: !!s.hashInvalid,
     };
   });
   const sum = (k) => reports.reduce((a, r) => a + r[k], 0);
@@ -197,7 +215,8 @@ export function auditBatchToMarkdown({ summary, title = '批量审计汇总' }) 
   if (summary.dataName) lines.push(`- 数据集：${summary.dataName}`);
   lines.push('', '| 报告 | 结论 | 通过 | 不符 | 无法复现 | 判定 |', '| :-- | --: | --: | --: | --: | :-- |');
   for (const r of summary.entries) {
-    lines.push(`| ${String(r.title).replace(/\|/g, '\\|')} | ${r.total} | ${r.ok} | ${r.mismatch} | ${r.unreproducible} | ${r.passed ? '通过' : '不通过'} |`);
+    const verdict = r.hashInvalid ? '声明哈希格式无效，无法判定' : r.passed ? '通过' : '不通过';
+    lines.push(`| ${String(r.title).replace(/\|/g, '\\|')} | ${r.total} | ${r.ok} | ${r.mismatch} | ${r.unreproducible} | ${verdict} |`);
   }
   return lines.join('\n') + '\n';
 }

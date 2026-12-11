@@ -2,10 +2,9 @@
 // Excel「另存为 CSV」在中文 Windows 下默认输出 GBK，直接按 UTF-8 读就是一屏乱码。
 // 这里先按 UTF-8 严格解码（非 UTF-8 会抛错），失败再按 GB18030（向下兼容 GBK/GB2312）。
 
-const GB_LABEL = 'GB18030';
-
 /** @param {Uint8Array|ArrayBuffer} input 原始字节 */
 export function decodeTextBuffer(input) {
+  const GB_LABEL = 'GB18030';
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
 
   // UTF-8 BOM：Excel 有时会写，解码前必须去掉，否则第一列名会带个不可见字符

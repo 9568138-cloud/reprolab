@@ -175,3 +175,10 @@ export function histogram(values, binCount = 8) {
   }
   return { bins, min, max, n: v.length, width };
 }
+
+/** 将本模块的原实现嵌入零依赖离线校验脚本。 */
+export function statisticsReplaySource() {
+  return `const round = ${round};
+${[describe, pearson, linearFit, correlationPValue, betai, lgamma, betacf,
+    detectOutliers, quantile, meanStd, welchTTest, histogram].join('\n')}`;
+}

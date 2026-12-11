@@ -2,8 +2,10 @@
 
 /** 把一列文本尽量解析成数字（去掉单位、千分位、百分号；万/亿/千 会换算） */
 export function forceNumericColumn(dataset, name) {
-  const col = dataset.columns.find((c) => c.name === name);
-  if (!col) throw new Error(`找不到列：${name}`);
+  const matches = dataset.columns.filter((column) => column.name === name);
+  if (!matches.length) throw new Error(`找不到列：${name}`);
+  if (matches.length > 1) throw new Error(`列「${name}」存在重名表头，请重命名后重新导入 CSV`);
+  const [col] = matches;
   if (col.kind === 'number') return { dataset, parsed: 0, failed: 0, scaled: 0, already: true };
   const SCALE = [['百万', 1e6], ['亿', 1e8], ['万', 1e4], ['千', 1e3]];
   let parsed = 0;
@@ -31,6 +33,25 @@ export function forceNumericColumn(dataset, name) {
   });
   const columns = dataset.columns.map((c) => (c.name === name ? { ...c, kind: 'number', forced: true } : c));
   return { dataset: { ...dataset, columns, rows }, parsed, failed, scaled, already: false };
+}
+
+/** 可选计划字段，列名按 CSV 表头匹配。 */
+export function validateNumericColumns(columns, dataset) {
+  if (columns === undefined) return;
+  if (!Array.isArray(columns) || columns.some((name) => typeof name !== 'string' || !name.trim())
+    || new Set(columns).size !== columns.length) {
+    throw new Error('numericColumns 必须是无重复的列名数组');
+  }
+  if (dataset) {
+    const names = new Set(dataset.columns.map((column) => column.name));
+    const missing = columns.find((name) => !names.has(name));
+    if (missing !== undefined) throw new Error('numericColumns 不存在列：' + missing);
+  }
+}
+
+/** 用 DSL v1 的手动数值转换规则重建分析数据，保留输入数据。 */
+export function applyNumericColumns(dataset, columns = []) {
+  return columns.reduce((current, name) => forceNumericColumn(current, name).dataset, dataset);
 }
 
 /** 单列画像 */
